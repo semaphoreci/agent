@@ -72,14 +72,20 @@ func (f *fakeIngest) handle(w http.ResponseWriter, r *http.Request) {
 			exp = f.expiresAt()
 		}
 		_, _ = fmt.Fprintf(w, `{"token":"ingest-%d","expires_at":%d}`, f.exchanges, exp)
-	case "/api/v1/metrics/" + testJobID:
+	case "/api/v1/ingest/" + testJobID:
 		if f.delay > 0 {
 			f.mu.Unlock()
 			time.Sleep(f.delay)
 			f.mu.Lock()
 		}
 		f.pushes++
-		body, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(r.Body)
+		var env map[string]json.RawMessage
+		if json.Unmarshal(raw, &env) != nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		body := []byte(env["metrics"])
 		f.bodies = append(f.bodies, body)
 		f.tokens = append(f.tokens, auth)
 		code := f.ingest(f.pushes, auth)
@@ -107,7 +113,14 @@ func (f *fakeIngest) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		w.WriteHeader(code)
+		switch code {
+		case http.StatusNoContent, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+			// per-section answers
+			_, _ = fmt.Fprintf(w, `{"metrics":{"status":%d}}`, code)
+		default:
+			// whole-request answers (401, 403, 410, 429, 5xx)
+			w.WriteHeader(code)
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
