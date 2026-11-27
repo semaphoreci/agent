@@ -4,8 +4,9 @@
 //
 // Authentication: the job's callback token is exchanged at
 // POST <url>/api/v1/token/<job_id> for a short-lived ingest token scoped to
-// the job, which authenticates POST <url>/api/v1/metrics/<job_id>. A 401 on
-// push triggers a new exchange.
+// the job, which authenticates POST <url>/api/v1/ingest/<job_id>: one request
+// about every second carrying the pending metrics and the pending log events
+// (see LogPusher). A 401 on push triggers a new exchange.
 //
 // The collector never blocks or fails the job: every error is logged and
 // the data is buffered (bounded) or dropped.
@@ -46,7 +47,8 @@ const (
 // Defaults.
 const (
 	DefaultSampleInterval = 2 * time.Second
-	DefaultFlushInterval  = 10 * time.Second
+	// Metrics and logs go out together about once per second.
+	DefaultFlushInterval = time.Second
 	// About 30 minutes of samples when the endpoint is unreachable.
 	DefaultMaxBuffered = 900
 	// Connection tracking is read on every this many samples (the table
@@ -399,65 +401,80 @@ func (c *Collector) push(ctx context.Context) bool {
 	c.pushMu.Lock()
 	defer c.pushMu.Unlock()
 	for ctx.Err() == nil {
+		// Metrics section: the pinned batch (outcome unknown, resent byte
+		// for byte) or the next one from the buffers.
 		c.mu.Lock()
-		if c.stopped {
-			c.mu.Unlock()
-			return true
-		}
-		pinned := c.pinBody != nil
-		if !pinned && len(c.samples) == 0 && len(c.events) == 0 && (c.metaSent || c.meta == nil) {
-			c.mu.Unlock()
-			return true
-		}
-		body := c.pinBody
-		if !pinned {
-			var meta *Meta
-			if !c.metaSent {
-				meta = c.meta
-			}
-			body, c.pinNS, c.pinNE = c.encode(meta)
-		}
-		c.mu.Unlock()
-
-		res := resultDrop
-		if body != nil {
-			res = c.send(ctx, body)
-		}
-
-		c.mu.Lock()
-		ns, ne := c.pinNS, c.pinNE
-		c.pinBody, c.pinNS, c.pinNE = nil, 0, 0
-		switch res {
-		case resultRetry:
-			// Maybe stored: resend the same bytes next time.
-			c.pinBody, c.pinNS, c.pinNE = body, ns, ne
-		case resultOK, resultDuplicate, resultDrop:
-			c.samples = c.samples[ns:]
-			c.events = c.events[ne:]
-			// The meta went out with this batch. Stored, or the server
-			// already has it (409), or it is invalid and resending it
-			// gets the same answer (422).
-			c.metaSent = true
-			if res != resultDrop {
-				c.rejects = 0
-			} else {
-				c.rejects++
-				if c.rejects >= maxConsecutiveRejects {
-					log.Warn("Job metrics: too many rejected batches, stopping")
-					c.stopped = true
+		var mbody []byte
+		mpending := false
+		if !c.stopped {
+			if c.pinBody != nil {
+				mbody, mpending = c.pinBody, true
+			} else if len(c.samples) > 0 || len(c.events) > 0 || (!c.metaSent && c.meta != nil) {
+				var meta *Meta
+				if !c.metaSent {
+					meta = c.meta
 				}
+				mbody, c.pinNS, c.pinNE = c.encode(meta)
+				mpending = true
 			}
-		case resultStop:
-			// Nothing more is accepted for this job: free the buffers.
-			c.stopped = true
-			c.samples, c.events = nil, nil
 		}
 		c.mu.Unlock()
-		if res == resultRetry {
+
+		// Logs section: rebuilt every time, the server dedupes by seq.
+		lbody := c.logs.section()
+
+		if !mpending && lbody == nil {
+			return true
+		}
+		mres, lres, lnext := resultDrop, resultOK, int64(0)
+		if mbody != nil || lbody != nil {
+			mres, lres, lnext = c.send(ctx, mbody, lbody)
+		}
+		if mpending {
+			c.applyMetrics(mbody, mres)
+		}
+		if lbody != nil {
+			c.logs.apply(lres, lnext)
+		}
+		if (mpending && mres == resultRetry) || (lbody != nil && lres == resultRetry) {
 			return false
 		}
 	}
 	return false
+}
+
+// applyMetrics books the outcome of the metrics section; mbody is the
+// batch that was sent.
+func (c *Collector) applyMetrics(body []byte, res result) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ns, ne := c.pinNS, c.pinNE
+	c.pinBody, c.pinNS, c.pinNE = nil, 0, 0
+	switch res {
+	case resultRetry:
+		// Maybe stored: resend the same bytes next time.
+		c.pinBody, c.pinNS, c.pinNE = body, ns, ne
+	case resultOK, resultDuplicate, resultDrop:
+		c.samples = c.samples[ns:]
+		c.events = c.events[ne:]
+		// The meta went out with this batch. Stored, or the server
+		// already has it (409), or it is invalid and resending it
+		// gets the same answer (422).
+		c.metaSent = true
+		if res != resultDrop {
+			c.rejects = 0
+		} else {
+			c.rejects++
+			if c.rejects >= maxConsecutiveRejects {
+				log.Warn("Job metrics: too many rejected batches, stopping")
+				c.stopped = true
+			}
+		}
+	case resultStop:
+		// Nothing more is accepted for this job: free the buffers.
+		c.stopped = true
+		c.samples, c.events = nil, nil
+	}
 }
 
 type result int
@@ -493,41 +510,108 @@ func (c *Collector) encode(meta *Meta) ([]byte, int, int) {
 	}
 }
 
-func (c *Collector) send(ctx context.Context, body []byte) result {
+type sectionAnswer struct {
+	Status  int    `json:"status"`
+	NextSeq *int64 `json:"next_seq"`
+}
+
+type ingestAnswer struct {
+	Metrics *sectionAnswer `json:"metrics"`
+	Logs    *sectionAnswer `json:"logs"`
+}
+
+// send posts one combined request with the sections that are not nil.
+// Returns the metrics outcome, the logs outcome and the server's next log seq.
+func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, result, int64) {
+	env := map[string]json.RawMessage{}
+	if mbody != nil {
+		env["metrics"] = mbody
+	}
+	if lbody != nil {
+		env["logs"] = lbody
+	}
+	body, err := json.Marshal(env)
+	if err != nil {
+		return resultDrop, resultStop, 0
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		token, err := c.ingestToken(ctx, attempt > 0)
 		if err != nil {
 			log.Debugf("Job metrics: token: %v", err)
 			if errors.Is(err, errStop) {
-				return resultStop
+				return resultStop, resultStop, 0
 			}
-			return resultRetry
+			return resultRetry, resultRetry, 0
 		}
-		code, err := c.post(ctx, c.opts.URL+"/api/v1/metrics/"+c.opts.JobID, token, body, nil)
+		var ans ingestAnswer
+		code, err := c.post(ctx, c.opts.URL+"/api/v1/ingest/"+c.opts.JobID, token, body, &ans)
 		if err != nil {
 			log.Debugf("Job metrics: push: %v", err)
-			return resultRetry
+			return resultRetry, resultRetry, 0
 		}
-		switch {
-		case code == http.StatusNoContent || code == http.StatusOK:
-			return resultOK
-		case code == http.StatusUnauthorized:
+		switch code {
+		case http.StatusOK:
+			lres, next := logsOutcome(ans.Logs)
+			return metricsOutcome(ans.Metrics), lres, next
+		case http.StatusUnauthorized:
 			continue // exchange again once
-		case code == http.StatusConflict:
-			// Samples not newer than the stored ones: this exact batch
-			// was stored by an attempt whose answer got lost.
-			return resultDuplicate
-		case code == http.StatusUnprocessableEntity:
-			log.Warn("Job metrics: batch rejected by the server")
-			return resultDrop
-		case code == http.StatusGone, code == http.StatusRequestEntityTooLarge, code == http.StatusForbidden:
+		case http.StatusGone, http.StatusForbidden:
 			log.Infof("Job metrics: server answered %d, stopping", code)
-			return resultStop
+			return resultStop, resultStop, 0
+		case http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			// The request as a whole was refused; sections never exceed the
+			// server limits, so this is a mismatch that resending cannot fix.
+			log.Warnf("Job metrics: request refused (%d)", code)
+			return resultDrop, resultStop, 0
 		default:
-			return resultRetry
+			return resultRetry, resultRetry, 0
 		}
 	}
-	return resultRetry
+	return resultRetry, resultRetry, 0
+}
+
+func metricsOutcome(a *sectionAnswer) result {
+	if a == nil {
+		return resultRetry
+	}
+	switch a.Status {
+	case http.StatusNoContent, http.StatusOK:
+		return resultOK
+	case http.StatusConflict:
+		// Samples not newer than the stored ones: this exact batch
+		// was stored by an attempt whose answer got lost.
+		return resultDuplicate
+	case http.StatusUnprocessableEntity:
+		log.Warn("Job metrics: batch rejected by the server")
+		return resultDrop
+	case http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusForbidden:
+		log.Infof("Job metrics: server answered %d, stopping", a.Status)
+		return resultStop
+	default:
+		return resultRetry
+	}
+}
+
+func logsOutcome(a *sectionAnswer) (result, int64) {
+	if a == nil {
+		return resultRetry, 0
+	}
+	switch a.Status {
+	case http.StatusOK, http.StatusConflict:
+		// 409: a gap; next_seq tells where the server is. Both ack to it.
+		if a.NextSeq == nil {
+			return resultRetry, 0
+		}
+		return resultOK, *a.NextSeq
+	case http.StatusUnprocessableEntity:
+		log.Warn("Job logs: batch rejected by the server, stopping")
+		return resultStop, 0
+	case http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusForbidden:
+		log.Infof("Job logs: server answered %d, stopping", a.Status)
+		return resultStop, 0
+	default:
+		return resultRetry, 0
+	}
 }
 
 var errStop = errors.New("metrics not accepted for this job")

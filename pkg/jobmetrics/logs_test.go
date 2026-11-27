@@ -23,6 +23,8 @@ type fakeLogs struct {
 	answer     func(n int) int // status override for push n (0 = normal)
 	loseAnswer func(n int) bool
 	server     *httptest.Server
+	// bytes of metrics sections seen
+	metricsSeen int
 }
 
 func newFakeLogs(t *testing.T) *fakeLogs {
@@ -38,27 +40,47 @@ func (f *fakeLogs) handle(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v1/token/" + testJobID:
 		_, _ = fmt.Fprint(w, `{"token":"ingest-1","expires_at":0}`)
-	case "/api/v1/logs/" + testJobID:
+	case "/api/v1/ingest/" + testJobID:
 		f.pushes++
 		if f.answer != nil {
 			if code := f.answer(f.pushes); code != 0 {
-				w.WriteHeader(code)
+				if code == http.StatusGone || code == http.StatusForbidden || code >= 500 {
+					w.WriteHeader(code)
+				} else {
+					_, _ = fmt.Fprintf(w, `{"metrics":{"status":204},"logs":{"status":%d}}`, code)
+				}
 				return
 			}
 		}
-		var b struct {
-			V      int               `json:"v"`
-			Seq    int64             `json:"seq"`
-			Events []json.RawMessage `json:"events"`
+		var env struct {
+			Metrics json.RawMessage `json:"metrics"`
+			Logs    *struct {
+				V      int               `json:"v"`
+				Seq    int64             `json:"seq"`
+				Events []json.RawMessage `json:"events"`
+			} `json:"logs"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.V != 1 || len(b.Events) == 0 {
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		f.metricsSeen += len(env.Metrics)
+		b := env.Logs
+		if b == nil {
+			_, _ = fmt.Fprint(w, `{"metrics":{"status":204}}`)
+			return
+		}
+		m := ""
+		if len(env.Metrics) > 0 {
+			m = `"metrics":{"status":204},`
+		}
+		if b.V != 1 || len(b.Events) == 0 {
+			_, _ = fmt.Fprintf(w, `{%s"logs":{"status":422}}`, m)
 			return
 		}
 		next := int64(len(f.stored))
 		if b.Seq > next {
-			w.WriteHeader(http.StatusConflict)
-			_, _ = fmt.Fprintf(w, `{"next_seq":%d}`, next)
+			_, _ = fmt.Fprintf(w, `{%s"logs":{"status":409,"next_seq":%d}}`, m, next)
 			return
 		}
 		for i, e := range b.Events {
@@ -73,7 +95,7 @@ func (f *fakeLogs) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"next_seq":%d}`, len(f.stored))
+		_, _ = fmt.Fprintf(w, `{%s"logs":{"status":200,"next_seq":%d}}`, m, len(f.stored))
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -107,7 +129,7 @@ func Test__LogsAreStreamedExactlyAsTheFileBackendWritesThem(t *testing.T) {
 		b, _ := json.Marshal(e)
 		want = append(want, string(b))
 	}
-	require.True(t, p.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	assert.Equal(t, want, srv.lines())
 	assert.Contains(t, srv.lines()[2], `\u001b[32mok\u001b[0m\nnext\r\n\u0000`, "output verbatim")
 }
@@ -123,7 +145,7 @@ func Test__LogTeeOnTheLogger(t *testing.T) {
 	l.LogCommandOutput("hi\n")
 	l.LogCommandFinished("make", 0, 1, 2)
 	l.LogJobFinished("passed")
-	require.True(t, p.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	got := srv.lines()
 	require.Len(t, got, 5)
 	assert.Contains(t, got[4], `"event":"job_finished"`)
@@ -136,9 +158,9 @@ func Test__LostAnswerIsResentWithoutDuplicates(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: i, Output: fmt.Sprint(i)})
 	}
-	assert.False(t, p.push(t.Context()), "unknown outcome: retry later")
+	assert.False(t, p.c.push(t.Context()), "unknown outcome: retry later")
 	p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 3, Output: "3"})
-	require.True(t, p.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	got := srv.lines()
 	require.Len(t, got, 4, "every event exactly once")
 	assert.Contains(t, got[3], `"output":"3"`)
@@ -148,13 +170,13 @@ func Test__GapAnswerResyncsToTheServer(t *testing.T) {
 	srv := newFakeLogs(t)
 	p := newTestPusher(t, srv.server.URL)
 	p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
-	require.True(t, p.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	// pretend the agent lost track: base ahead of the server
 	p.mu.Lock()
 	p.base, p.next = 5, 5
 	p.mu.Unlock()
 	p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 2})
-	p.push(t.Context())
+	p.c.push(t.Context())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	assert.True(t, p.stopped, "server behind what we already dropped: stop, never resend out of order")
@@ -166,9 +188,9 @@ func Test__StopAnswersStopStreaming(t *testing.T) {
 		srv.answer = func(int) int { return code }
 		p := newTestPusher(t, srv.server.URL)
 		p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
-		assert.True(t, p.push(t.Context()), "%d", code)
+		assert.True(t, p.c.push(t.Context()), "%d", code)
 		p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 2})
-		assert.True(t, p.push(t.Context()))
+		assert.True(t, p.c.push(t.Context()))
 		srv.mu.Lock()
 		assert.Equal(t, 1, srv.pushes, "%d: nothing more is sent", code)
 		srv.mu.Unlock()
@@ -185,8 +207,8 @@ func Test__ServerErrorsRetryAndKeepEvents(t *testing.T) {
 	}
 	p := newTestPusher(t, srv.server.URL)
 	p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
-	assert.False(t, p.push(t.Context()))
-	require.True(t, p.push(t.Context()))
+	assert.False(t, p.c.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	assert.Len(t, srv.lines(), 1)
 }
 
@@ -198,7 +220,7 @@ func Test__BuffersAreBoundedAndBatchesRespectLimits(t *testing.T) {
 	for i := 0; i < MaxLogEventsPerPush+10; i++ {
 		p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: i, Output: "l\n"})
 	}
-	require.True(t, p.push(t.Context()))
+	require.True(t, p.c.push(t.Context()))
 	got := srv.lines()
 	require.Len(t, got, MaxLogEventsPerPush+11)
 	assert.LessOrEqual(t, len(got[0]), maxLogOutputBytes)
@@ -223,7 +245,6 @@ func Test__LogStopIsBoundedWhenTheEndpointIsDown(t *testing.T) {
 	url := srv.server.URL
 	srv.server.Close()
 	p := newTestPusher(t, url)
-	p.Start()
 	p.LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
 	start := time.Now()
 	p.Stop(time.Second)
@@ -235,6 +256,63 @@ func Test__NilPusherIsSafe(t *testing.T) {
 	var c *Collector
 	p := c.Logs()
 	p.LogEvent(&eventlogger.JobStartedEvent{})
-	p.Start()
 	p.Stop(time.Second)
+}
+
+func Test__MetricsAndLogsGoOutInOneRequest(t *testing.T) {
+	srv := newFakeLogs(t)
+	c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+	c.sample()
+	c.sample()
+	c.Logs().LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
+	require.True(t, c.push(t.Context()))
+	srv.mu.Lock()
+	assert.Equal(t, 1, srv.pushes, "one request for both")
+	assert.Positive(t, srv.metricsSeen)
+	srv.mu.Unlock()
+	assert.Len(t, srv.lines(), 1)
+}
+
+func Test__MetricsNeverWaitForLogs(t *testing.T) {
+	srv := newFakeLogs(t)
+	c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+	c.sample()
+	c.sample()
+	require.True(t, c.push(t.Context()), "no log events: metrics go out alone")
+	srv.mu.Lock()
+	assert.Equal(t, 1, srv.pushes)
+	assert.Positive(t, srv.metricsSeen)
+	srv.mu.Unlock()
+
+	assert.True(t, c.push(t.Context()), "nothing pending: no request")
+	srv.mu.Lock()
+	assert.Equal(t, 1, srv.pushes)
+	srv.mu.Unlock()
+}
+
+func Test__StoppedLogsKeepMetricsGoing(t *testing.T) {
+	srv := newFakeLogs(t)
+	srv.answer = func(n int) int {
+		if n == 1 {
+			return http.StatusRequestEntityTooLarge // logs section: job log cap
+		}
+		return 0
+	}
+	c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+	c.Logs().LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
+	require.True(t, c.push(t.Context()))
+	c.Logs().LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 2})
+	c.sample()
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	assert.Equal(t, 2, srv.pushes, "metrics still pushed")
+	assert.Positive(t, srv.metricsSeen)
+	assert.Empty(t, srv.stored, "no more logs after the cap")
+}
+
+func Test__DefaultCadenceIsOneSecond(t *testing.T) {
+	assert.Equal(t, time.Second, DefaultFlushInterval)
+	assert.Equal(t, 2*time.Second, DefaultSampleInterval)
 }

@@ -33,6 +33,7 @@ type metricsTestServer struct {
 	ingest  int // status for metrics pushes
 	server  *httptest.Server
 	results []string
+	logs    []string // streamed log lines
 }
 
 func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
@@ -51,28 +52,51 @@ func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 		case r.URL.Path == "/api/v1/token/job-1":
 			m.calls = append(m.calls, "exchange")
 			_, _ = io.WriteString(w, `{"token":"ingest","expires_at":0}`)
-		case r.URL.Path == "/api/v1/metrics/job-1":
-			if m.ingest != http.StatusNoContent {
+		case r.URL.Path == "/api/v1/ingest/job-1":
+			var env struct {
+				Metrics *struct {
+					Events []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"events"`
+				} `json:"metrics"`
+				Logs *struct {
+					Seq    int64             `json:"seq"`
+					Events []json.RawMessage `json:"events"`
+				} `json:"logs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&env)
+			if m.ingest != http.StatusNoContent && env.Metrics != nil {
 				m.calls = append(m.calls, fmt.Sprintf("metrics %d", m.ingest))
-				w.WriteHeader(m.ingest)
+				switch m.ingest {
+				case http.StatusConflict, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+					_, _ = fmt.Fprintf(w, `{"metrics":{"status":%d}}`, m.ingest)
+				default:
+					w.WriteHeader(m.ingest)
+				}
 				return
 			}
-			var b struct {
-				Events []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"events"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			call := "metrics"
-			for _, e := range b.Events {
-				m.events = append(m.events, strings.TrimSpace(e.Type+" "+e.Text))
-				if e.Type == "job_finished" {
-					call = "metrics job_finished"
+			resp := map[string]interface{}{}
+			if env.Metrics != nil {
+				call := "metrics"
+				for _, e := range env.Metrics.Events {
+					m.events = append(m.events, strings.TrimSpace(e.Type+" "+e.Text))
+					if e.Type == "job_finished" {
+						call = "metrics job_finished"
+					}
 				}
+				m.calls = append(m.calls, call)
+				resp["metrics"] = map[string]int{"status": http.StatusNoContent}
 			}
-			m.calls = append(m.calls, call)
-			w.WriteHeader(http.StatusNoContent)
+			if env.Logs != nil {
+				for i, e := range env.Logs.Events {
+					if env.Logs.Seq+int64(i) >= int64(len(m.logs)) {
+						m.logs = append(m.logs, string(e))
+					}
+				}
+				resp["logs"] = map[string]int64{"status": http.StatusOK, "next_seq": int64(len(m.logs))}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		case r.URL.Path == "/finished":
 			body, _ := io.ReadAll(r.Body)
 			m.results = append(m.results, string(body))

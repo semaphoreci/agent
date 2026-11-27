@@ -1,11 +1,8 @@
 package jobmetrics
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"net/http"
 	"sync"
 	"time"
 
@@ -23,11 +20,10 @@ const (
 	// Bounded memory: past this the pusher stops streaming. The local log
 	// file stays complete and is archived as before.
 	DefaultMaxLogBuffered = 8 << 20
-	DefaultLogFlush       = time.Second
 )
 
-// LogPusher streams the job's log events, numbered from 0, to
-// POST <url>/api/v1/logs/<job_id> with the collector's ingest token. The
+// LogPusher queues the job's log events, numbered from 0, for the
+// collector's combined push (the logs section of POST <url>/api/v1/ingest). The
 // local file backend stays the source of truth; this never blocks or fails
 // the job. Every event is sent as the file backend writes it (json.Marshal
 // of the event struct), so output keeps newlines and ANSI.
@@ -42,12 +38,7 @@ type LogPusher struct {
 	max     int
 	stopped bool
 
-	pushMu    sync.Mutex
-	cancel    context.CancelFunc
-	done      chan struct{}
-	startOnce sync.Once
-	stopOnce  sync.Once
-	flush     time.Duration
+	stopOnce sync.Once
 }
 
 // Logs returns the collector's log pusher (nil when metrics are off).
@@ -58,7 +49,7 @@ func (c *Collector) Logs() *LogPusher {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.logs == nil {
-		c.logs = &LogPusher{c: c, max: DefaultMaxLogBuffered, flush: DefaultLogFlush}
+		c.logs = &LogPusher{c: c, max: DefaultMaxLogBuffered}
 	}
 	return c.logs
 }
@@ -123,42 +114,18 @@ func marshalOutput(m map[string]interface{}) ([]byte, error) {
 	}{Event: "cmd_output", Timestamp: int(ts), Output: m["output"].(string)})
 }
 
-// Start pushes in the background.
-func (p *LogPusher) Start() {
-	if p == nil {
-		return
-	}
-	p.startOnce.Do(func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		p.mu.Lock()
-		p.cancel = cancel
-		p.done = make(chan struct{})
-		p.mu.Unlock()
-		go func() {
-			defer close(p.done)
-			every(ctx, p.flush, func() { p.push(ctx) })
-		}()
-	})
-}
-
 // Stop pushes what is left, bounded by timeout. Call it after the job's
-// job_finished event was logged.
+// job_finished event was logged; the collector's own loop has usually
+// stopped by then.
 func (p *LogPusher) Stop(timeout time.Duration) {
 	if p == nil {
 		return
 	}
 	p.stopOnce.Do(func() {
-		p.mu.Lock()
-		cancel, done := p.cancel, p.done
-		p.mu.Unlock()
-		if cancel != nil {
-			cancel()
-			<-done
-		}
-		ctx, cancelPush := context.WithTimeout(context.Background(), timeout)
-		defer cancelPush()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 		for i := 0; i < 5 && ctx.Err() == nil; i++ {
-			if p.push(ctx) {
+			if p.c.push(ctx) {
 				return
 			}
 			select {
@@ -177,53 +144,53 @@ type logBatch struct {
 	Events []json.RawMessage `json:"events"`
 }
 
-// push sends pending events until none are left. Returns false when it has
-// to retry later.
-func (p *LogPusher) push(ctx context.Context) bool {
-	p.pushMu.Lock()
-	defer p.pushMu.Unlock()
-	for ctx.Err() == nil {
-		p.mu.Lock()
-		if p.stopped || len(p.events) == 0 {
-			p.mu.Unlock()
-			return true
-		}
-		b := logBatch{V: LogSchemaVersion, Agent: p.c.opts.AgentVersion, Seq: p.base}
-		size := 128
-		for _, e := range p.events {
-			if len(b.Events) == MaxLogEventsPerPush || (len(b.Events) > 0 && size+len(e)+1 > MaxLogBatchBytes) {
-				break
-			}
-			b.Events = append(b.Events, e)
-			size += len(e) + 1
-		}
-		p.mu.Unlock()
-
-		body, err := json.Marshal(&b)
-		if err != nil {
-			return true
-		}
-		next, res := p.send(ctx, body)
-		p.mu.Lock()
-		switch res {
-		case resultOK:
-			p.ack(next)
-		case resultStop, resultDrop:
-			p.stopped = true
-			p.events, p.bytes = nil, 0
-		}
-		p.mu.Unlock()
-		if res == resultRetry {
-			return false
-		}
+// section encodes the pending events as a log section, nil when there is
+// nothing to send.
+func (p *LogPusher) section() []byte {
+	if p == nil {
+		return nil
 	}
-	return false
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || len(p.events) == 0 {
+		return nil
+	}
+	b := logBatch{V: LogSchemaVersion, Agent: p.c.opts.AgentVersion, Seq: p.base}
+	size := 128
+	for _, e := range p.events {
+		if len(b.Events) == MaxLogEventsPerPush || (len(b.Events) > 0 && size+len(e)+1 > MaxLogBatchBytes) {
+			break
+		}
+		b.Events = append(b.Events, e)
+		size += len(e) + 1
+	}
+	body, err := json.Marshal(&b)
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+// apply books the outcome of a log section.
+func (p *LogPusher) apply(res result, next int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch res {
+	case resultOK:
+		p.ack(next)
+	case resultStop, resultDrop:
+		p.stopped = true
+		p.events, p.bytes = nil, 0
+	}
 }
 
 // ack drops events below next; callers hold p.mu. A server behind what we
 // already dropped cannot be repaired from here: stop streaming.
 func (p *LogPusher) ack(next int64) {
-	if next < p.base || next > p.next {
+	// The server never answers 200 without taking the batch's first event,
+	// and a 409 always reports a seq below ours: anything else is a bug that
+	// resending cannot fix.
+	if next <= p.base || next > p.next {
 		log.Warnf("Job logs: server expects seq %d outside %d-%d, stopping", next, p.base, p.next)
 		p.stopped = true
 		p.events, p.bytes = nil, 0
@@ -236,66 +203,3 @@ func (p *LogPusher) ack(next int64) {
 	p.events = p.events[n:]
 	p.base = next
 }
-
-func (p *LogPusher) send(ctx context.Context, body []byte) (int64, result) {
-	c := p.c
-	for attempt := 0; attempt < 2; attempt++ {
-		token, err := c.ingestToken(ctx, attempt > 0)
-		if err != nil {
-			if errors.Is(err, errStop) {
-				return 0, resultStop
-			}
-			return 0, resultRetry
-		}
-		code, next, err := p.post(ctx, token, body)
-		if err != nil {
-			log.Debugf("Job logs: push: %v", err)
-			return 0, resultRetry
-		}
-		switch code {
-		case http.StatusOK, http.StatusConflict:
-			// 409: a gap; next tells where the server is. Both ack to next.
-			return next, resultOK
-		case http.StatusUnauthorized:
-			continue
-		case http.StatusUnprocessableEntity:
-			log.Warn("Job logs: batch rejected by the server, stopping")
-			return 0, resultDrop
-		case http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusForbidden:
-			log.Infof("Job logs: server answered %d, stopping", code)
-			return 0, resultStop
-		default:
-			return 0, resultRetry
-		}
-	}
-	return 0, resultRetry
-}
-
-func (p *LogPusher) post(ctx context.Context, token string, body []byte) (int, int64, error) {
-	var resp struct {
-		NextSeq *int64 `json:"next_seq"`
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.c.opts.URL+"/api/v1/logs/"+p.c.opts.JobID, bytes.NewReader(body))
-	if err != nil {
-		return 0, 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	if p.c.opts.UserAgent != "" {
-		req.Header.Set("User-Agent", p.c.opts.UserAgent)
-	}
-	res, err := p.c.opts.Client.Do(req)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusConflict {
-		if err := json.NewDecoder(res.Body).Decode(&resp); err != nil || resp.NextSeq == nil {
-			return 0, 0, errBadNext
-		}
-		return res.StatusCode, *resp.NextSeq, nil
-	}
-	return res.StatusCode, 0, nil
-}
-
-var errBadNext = errors.New("logs response without next_seq")
