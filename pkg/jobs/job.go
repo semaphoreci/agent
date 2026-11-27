@@ -20,6 +20,7 @@ import (
 	eventlogger "github.com/semaphoreci/agent/pkg/eventlogger"
 	executors "github.com/semaphoreci/agent/pkg/executors"
 	httputils "github.com/semaphoreci/agent/pkg/httputils"
+	"github.com/semaphoreci/agent/pkg/jobmetrics"
 	"github.com/semaphoreci/agent/pkg/kubernetes"
 	"github.com/semaphoreci/agent/pkg/listener/selfhostedapi"
 	"github.com/semaphoreci/agent/pkg/retry"
@@ -73,6 +74,9 @@ type Job struct {
 
 	// Finished, but safe to read from other goroutines.
 	finished atomic.Bool
+
+	// Resource usage of the job, pushed to a metrics endpoint. Nil when disabled.
+	metrics *jobmetrics.Collector
 }
 
 type JobOptions struct {
@@ -93,7 +97,17 @@ type JobOptions struct {
 	UploadJobLogs                    string
 	RefreshTokenFn                   func() (string, error)
 	UserAgent                        string
+
+	// Base URL of the job metrics endpoint. Empty disables job metrics.
+	JobMetricsURL string
+	AgentVersion  string
+
+	// Where job metrics read /proc and /sys from. Tests only.
+	jobMetricsFS jobmetrics.ProcFS
 }
+
+// How long teardown waits for the last job metrics to be pushed.
+const jobMetricsFlushTimeout = 5 * time.Second
 
 func NewJob(request *api.JobRequest, client *http.Client) (*Job, error) {
 	return NewJobWithOptions(&JobOptions{
@@ -150,6 +164,18 @@ func NewJobWithOptions(options *JobOptions) (*Job, error) {
 	}
 
 	job.Executor = executor
+	job.metrics = jobmetrics.New(jobmetrics.Options{
+		URL:           options.JobMetricsURL,
+		JobID:         options.Request.JobID,
+		CallbackToken: options.Request.Callbacks.Token,
+		AgentVersion:  options.AgentVersion,
+		UserAgent:     options.UserAgent,
+		FS:            options.jobMetricsFS,
+	})
+	if job.metrics != nil {
+		job.Logger.Observer = job.metrics
+	}
+
 	return job, nil
 }
 
@@ -387,6 +413,7 @@ func (job *Job) Run() {
 
 func (job *Job) RunWithOptions(options RunOptions) {
 	log.Infof("Running job %s", job.Request.JobID)
+	job.metrics.Start()
 	executorRunning := false
 	epiloguesExecuted := false
 	result := JobFailed
@@ -644,6 +671,11 @@ func (job *Job) Teardown(result string, epiloguesExecuted bool, callbackRetryAtt
 	if epiloguesExecuted && job.Stopped {
 		result = JobStopped
 	}
+
+	// The metrics endpoint only accepts data while the job is running,
+	// so the last metrics go out before the finished callback. Bounded:
+	// an unreachable endpoint delays teardown by the timeout at most.
+	job.metrics.Stop(jobMetricsFlushTimeout)
 
 	if job.Request.Logger.Method == eventlogger.LoggerMethodPull {
 		return result, job.teardownWithCallbacks(result, callbackRetryAttempts)

@@ -1,0 +1,583 @@
+// Package jobmetrics samples the machine's resource usage while a job runs and
+// pushes it, tagged with the index of the running command, to a metrics
+// endpoint.
+//
+// Authentication: the job's callback token is exchanged at
+// POST <url>/api/v1/token/<job_id> for a short-lived ingest token scoped to
+// the job, which authenticates POST <url>/api/v1/metrics/<job_id>. A 401 on
+// push triggers a new exchange.
+//
+// The collector never blocks or fails the job: every error is logged and
+// the data is buffered (bounded) or dropped.
+package jobmetrics
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	log "github.com/sirupsen/logrus"
+)
+
+// Wire format limits (must match the server).
+const (
+	SchemaVersion      = 1
+	MaxSamplesPerBatch = 60
+	MaxEventsPerBatch  = 100
+	MaxTextRunes       = 200
+	MaxCommandIndex    = 10000
+	MaxBatchBytes      = 64 * 1024
+	maxBytesDelta      = 64 << 30
+	maxOpsDelta        = 100_000_000
+	maxPktsDelta       = 1_000_000_000
+	maxPeers           = 1_000_000
+)
+
+// Defaults.
+const (
+	DefaultSampleInterval = 2 * time.Second
+	DefaultFlushInterval  = 10 * time.Second
+	// About 30 minutes of samples when the endpoint is unreachable.
+	DefaultMaxBuffered = 900
+	// Consecutive rejected batches before the collector gives up.
+	maxConsecutiveRejects = 5
+)
+
+// Options configures a collector.
+type Options struct {
+	URL           string // base URL of the metrics endpoint
+	JobID         string
+	CallbackToken string
+	AgentVersion  string
+	Client        *http.Client
+	UserAgent     string
+	FS            ProcFS
+
+	SampleInterval time.Duration
+	FlushInterval  time.Duration
+	MaxBuffered    int
+	Now            func() time.Time
+}
+
+// Sample is one reading. Counters are deltas since the previous sample.
+type Sample struct {
+	T     int64   `json:"t"`
+	CI    int64   `json:"ci"`
+	CPU   float64 `json:"cpu"`
+	Steal float64 `json:"st"`
+	Mem   int64   `json:"mem"`
+	DR    uint64  `json:"dr"`
+	DW    uint64  `json:"dw"`
+	DRO   uint64  `json:"dro"`
+	DWO   uint64  `json:"dwo"`
+	RX    uint64  `json:"rx"`
+	TX    uint64  `json:"tx"`
+	RXP   uint64  `json:"rxp"`
+	TXP   uint64  `json:"txp"`
+	Peers int64   `json:"peers"`
+	UDP   int64   `json:"udp"`
+}
+
+// Event is a command boundary or the end of the job.
+type Event struct {
+	Type           string  `json:"type"`
+	T              int64   `json:"t"`
+	CI             *int64  `json:"ci,omitempty"`
+	Text           *string `json:"text,omitempty"`
+	Exit           *int64  `json:"exit,omitempty"`
+	DurMs          *int64  `json:"dur_ms,omitempty"`
+	SamplesTaken   *int64  `json:"samples_taken,omitempty"`
+	SamplesDropped *int64  `json:"samples_dropped,omitempty"`
+}
+
+// Meta describes the machine.
+type Meta struct {
+	NCPU     int64 `json:"ncpu"`
+	MemTotal int64 `json:"mem_total"`
+}
+
+type batch struct {
+	V       int      `json:"v"`
+	Agent   string   `json:"agent"`
+	Meta    *Meta    `json:"meta,omitempty"`
+	Samples []Sample `json:"samples"`
+	Events  []Event  `json:"events"`
+}
+
+// Collector samples and pushes. Safe for concurrent use.
+type Collector struct {
+	opts Options
+
+	mu          sync.Mutex
+	ci          int64
+	nextCI      int64
+	cmdStart    time.Time
+	samples     []Sample
+	events      []Event
+	meta        *Meta
+	metaSent    bool
+	taken       int64
+	dropped     int64
+	prev        *Counters
+	lastSampleT int64
+	token       string
+	stopped     bool // endpoint told us to stop, or too many rejects
+	rejects     int
+
+	pushMu    sync.Mutex // one push at a time
+	cancel    context.CancelFunc
+	done      chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once
+}
+
+// New returns a collector, or nil when metrics are not configured for this job.
+func New(o Options) *Collector {
+	if o.URL == "" || o.JobID == "" || o.CallbackToken == "" {
+		return nil
+	}
+	// The sampler reads Linux's /proc; elsewhere only a custom root works.
+	if runtime.GOOS != "linux" && o.FS.Proc == "" {
+		return nil
+	}
+	if o.Client == nil {
+		o.Client = &http.Client{Timeout: 10 * time.Second}
+	}
+	if o.FS.Proc == "" {
+		o.FS = DefaultFS
+	}
+	if o.SampleInterval <= 0 {
+		o.SampleInterval = DefaultSampleInterval
+	}
+	if o.FlushInterval <= 0 {
+		o.FlushInterval = DefaultFlushInterval
+	}
+	if o.MaxBuffered <= 0 {
+		o.MaxBuffered = DefaultMaxBuffered
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	o.URL = strings.TrimRight(o.URL, "/")
+	o.AgentVersion = agentVersion(o.AgentVersion)
+	return &Collector{opts: o, ci: -1}
+}
+
+// Start begins sampling and pushing in the background.
+func (c *Collector) Start() {
+	if c == nil {
+		return
+	}
+	c.startOnce.Do(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		c.mu.Lock()
+		c.cancel = cancel
+		c.done = make(chan struct{})
+		c.mu.Unlock()
+		c.sample() // baseline for the deltas
+		go c.loop(ctx)
+	})
+}
+
+func (c *Collector) loop(ctx context.Context) {
+	defer close(c.done)
+	st := time.NewTicker(c.opts.SampleInterval)
+	ft := time.NewTicker(c.opts.FlushInterval)
+	defer st.Stop()
+	defer ft.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-st.C:
+			c.sample()
+		case <-ft.C:
+			c.push(ctx)
+		}
+	}
+}
+
+// CommandStarted records the start of the next command.
+func (c *Collector) CommandStarted(directive string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nextCI > MaxCommandIndex {
+		c.ci = -1
+		return
+	}
+	c.ci = c.nextCI
+	c.nextCI++
+	c.cmdStart = c.opts.Now()
+	ci, text := c.ci, truncate(directive, MaxTextRunes)
+	c.addEvent(Event{Type: "cmd_started", T: c.cmdStart.UnixMilli(), CI: &ci, Text: &text})
+}
+
+// CommandFinished records the end of the running command.
+func (c *Collector) CommandFinished(exitCode int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ci < 0 {
+		return
+	}
+	now := c.opts.Now()
+	ci := c.ci
+	exit := int64(exitCode)
+	if exit < -1 || exit > 255 {
+		exit = -1
+	}
+	dur := now.Sub(c.cmdStart).Milliseconds()
+	if dur < 0 {
+		dur = 0
+	}
+	c.addEvent(Event{Type: "cmd_finished", T: now.UnixMilli(), CI: &ci, Exit: &exit, DurMs: &dur})
+	c.ci = -1
+}
+
+// Stop takes a last sample, records the end of the job and pushes what is
+// buffered, giving up after timeout.
+func (c *Collector) Stop(timeout time.Duration) {
+	if c == nil {
+		return
+	}
+	c.stopOnce.Do(func() { c.stop(timeout) })
+}
+
+func (c *Collector) stop(timeout time.Duration) {
+	c.mu.Lock()
+	cancel, done := c.cancel, c.done
+	c.mu.Unlock()
+	if cancel == nil {
+		return // never started
+	}
+	cancel()
+	<-done
+	c.sample()
+	c.mu.Lock()
+	taken, dropped := c.taken, c.dropped
+	c.addEvent(Event{Type: "job_finished", T: c.opts.Now().UnixMilli(), SamplesTaken: &taken, SamplesDropped: &dropped})
+	c.mu.Unlock()
+
+	ctx, cancelPush := context.WithTimeout(context.Background(), timeout)
+	defer cancelPush()
+	for i := 0; i < 5 && ctx.Err() == nil; i++ {
+		if c.push(ctx) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	log.Warn("Job metrics: could not push everything before the deadline")
+}
+
+// Stats returns how many samples were taken and dropped so far.
+func (c *Collector) Stats() (taken, dropped int64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.taken, c.dropped
+}
+
+// addEvent keeps at most MaxBuffered events; callers hold c.mu.
+func (c *Collector) addEvent(e Event) {
+	if len(c.events) >= c.opts.MaxBuffered {
+		c.events = c.events[1:]
+	}
+	c.events = append(c.events, e)
+}
+
+func (c *Collector) sample() {
+	cur, err := c.opts.FS.Read()
+	if err != nil {
+		log.Debugf("Job metrics: reading counters: %v", err)
+		return
+	}
+	now := c.opts.Now().UnixMilli()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped {
+		return
+	}
+	if c.meta == nil {
+		c.meta = &Meta{NCPU: int64(runtime.NumCPU()), MemTotal: cur.MemTotal}
+	}
+	prev := c.prev
+	c.prev = cur
+	if prev == nil {
+		return
+	}
+	// The server accepts at most one sample per second.
+	if now-c.lastSampleT < 1000 {
+		return
+	}
+	s := Sample{
+		T: now, CI: c.ci, Mem: cur.MemUsed,
+		DR: capped(cur.DiskRead, prev.DiskRead, maxBytesDelta), DW: capped(cur.DiskWrite, prev.DiskWrite, maxBytesDelta),
+		DRO: capped(cur.DiskROps, prev.DiskROps, maxOpsDelta), DWO: capped(cur.DiskWOps, prev.DiskWOps, maxOpsDelta),
+		RX: capped(cur.NetRX, prev.NetRX, maxBytesDelta), TX: capped(cur.NetTX, prev.NetTX, maxBytesDelta),
+		RXP: capped(cur.NetRXP, prev.NetRXP, maxPktsDelta), TXP: capped(cur.NetTXP, prev.NetTXP, maxPktsDelta),
+		Peers: min(max(cur.Peers, 0), maxPeers), UDP: min(max(cur.UDP, 0), maxPeers),
+	}
+	if total := delta(cur.CPUTotal, prev.CPUTotal); total > 0 {
+		busy := total - min(delta(cur.CPUIdle, prev.CPUIdle), total)
+		s.CPU = clampPct(float64(busy) * 100 / float64(total))
+		s.Steal = clampPct(float64(delta(cur.CPUSteal, prev.CPUSteal)) * 100 / float64(total))
+	}
+	s.Mem = min(max(s.Mem, 0), c.meta.MemTotal)
+	c.lastSampleT = now
+	c.taken++
+	if len(c.samples) >= c.opts.MaxBuffered {
+		c.samples = c.samples[1:]
+		c.dropped++
+	}
+	c.samples = append(c.samples, s)
+}
+
+// push sends everything buffered, batch by batch. Returns true when nothing is left.
+func (c *Collector) push(ctx context.Context) bool {
+	c.pushMu.Lock()
+	defer c.pushMu.Unlock()
+	for ctx.Err() == nil {
+		c.mu.Lock()
+		if c.stopped {
+			c.mu.Unlock()
+			return true
+		}
+		if len(c.samples) == 0 && len(c.events) == 0 && (c.metaSent || c.meta == nil) {
+			c.mu.Unlock()
+			return true
+		}
+		var meta *Meta
+		if !c.metaSent {
+			meta = c.meta
+		}
+		body, ns, ne := c.encode(meta)
+		c.mu.Unlock()
+
+		res := resultDrop
+		if body != nil {
+			res = c.send(ctx, body)
+		}
+
+		c.mu.Lock()
+		switch res {
+		case resultOK, resultDuplicate, resultDrop:
+			c.samples = c.samples[ns:]
+			c.events = c.events[ne:]
+			// The meta went out with this batch. Stored, or the server
+			// already has it (409), or it is invalid and resending it
+			// gets the same answer (422).
+			c.metaSent = true
+			if res != resultDrop {
+				c.rejects = 0
+			} else {
+				c.rejects++
+				if c.rejects >= maxConsecutiveRejects {
+					log.Warn("Job metrics: too many rejected batches, stopping")
+					c.stopped = true
+				}
+			}
+		case resultStop:
+			c.stopped = true
+		}
+		c.mu.Unlock()
+		if res == resultRetry {
+			return false
+		}
+	}
+	return false
+}
+
+type result int
+
+const (
+	resultOK result = iota
+	resultRetry
+	resultDuplicate // the server already has newer samples: drop the batch
+	resultDrop      // invalid batch: drop it
+	resultStop
+)
+
+// encode builds the next batch from the head of the buffers, as large as the
+// server takes. Callers hold c.mu.
+func (c *Collector) encode(meta *Meta) ([]byte, int, int) {
+	ns := min(len(c.samples), MaxSamplesPerBatch)
+	ne := min(len(c.events), MaxEventsPerBatch)
+	for {
+		b := batch{V: SchemaVersion, Agent: c.opts.AgentVersion, Meta: meta,
+			Samples: append([]Sample{}, c.samples[:ns]...), Events: append([]Event{}, c.events[:ne]...)}
+		body, err := json.Marshal(&b)
+		if err != nil {
+			return nil, ns, ne
+		}
+		if len(body) <= MaxBatchBytes || ns+ne <= 1 {
+			return body, ns, ne
+		}
+		if ne >= ns {
+			ne /= 2
+		} else {
+			ns /= 2
+		}
+	}
+}
+
+func (c *Collector) send(ctx context.Context, body []byte) result {
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := c.ingestToken(ctx, attempt > 0)
+		if err != nil {
+			log.Debugf("Job metrics: token: %v", err)
+			if errors.Is(err, errStop) {
+				return resultStop
+			}
+			return resultRetry
+		}
+		code, err := c.post(ctx, c.opts.URL+"/api/v1/metrics/"+c.opts.JobID, token, body, nil)
+		if err != nil {
+			log.Debugf("Job metrics: push: %v", err)
+			return resultRetry
+		}
+		switch {
+		case code == http.StatusNoContent || code == http.StatusOK:
+			return resultOK
+		case code == http.StatusUnauthorized:
+			continue // exchange again once
+		case code == http.StatusConflict:
+			return resultDuplicate // already stored (retried batch)
+		case code == http.StatusUnprocessableEntity:
+			log.Warn("Job metrics: batch rejected by the server")
+			return resultDrop
+		case code == http.StatusGone, code == http.StatusRequestEntityTooLarge, code == http.StatusForbidden:
+			log.Infof("Job metrics: server answered %d, stopping", code)
+			return resultStop
+		default:
+			return resultRetry
+		}
+	}
+	return resultRetry
+}
+
+var errStop = errors.New("metrics not accepted for this job")
+
+func (c *Collector) ingestToken(ctx context.Context, refresh bool) (string, error) {
+	c.mu.Lock()
+	tok := c.token
+	c.mu.Unlock()
+	if tok != "" && !refresh {
+		return tok, nil
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	code, err := c.post(ctx, c.opts.URL+"/api/v1/token/"+c.opts.JobID, c.opts.CallbackToken, nil, &resp)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case code == http.StatusOK && resp.Token != "":
+		c.mu.Lock()
+		c.token = resp.Token
+		c.mu.Unlock()
+		return resp.Token, nil
+	case code == http.StatusForbidden, code == http.StatusNotFound, code == http.StatusConflict, code == http.StatusUnauthorized:
+		// 409 is also "not started yet"; the job keeps running, so retry
+		// later unless the server is sure this job never gets metrics.
+		if code == http.StatusConflict {
+			return "", fmt.Errorf("token exchange: HTTP %d", code)
+		}
+		return "", errStop
+	default:
+		return "", fmt.Errorf("token exchange: HTTP %d", code)
+	}
+}
+
+func (c *Collector) post(ctx context.Context, url, token string, body []byte, out interface{}) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.opts.UserAgent != "" {
+		req.Header.Set("User-Agent", c.opts.UserAgent)
+	}
+	res, err := c.opts.Client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	if out != nil && res.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(data, out); err != nil {
+			return 0, err
+		}
+	}
+	return res.StatusCode, nil
+}
+
+// agentVersion keeps what the server accepts: 1-64 of [A-Za-z0-9._+-].
+func agentVersion(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r < utf8.RuneSelf && (r == '.' || r == '_' || r == '+' || r == '-' ||
+			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return r
+		}
+		return -1
+	}, v)
+	if len(v) > 64 {
+		v = v[:64]
+	}
+	if v == "" {
+		return "dev"
+	}
+	return v
+}
+
+func capped(cur, prev, limit uint64) uint64 {
+	return min(delta(cur, prev), limit)
+}
+
+func delta(cur, prev uint64) uint64 {
+	if cur < prev {
+		return 0 // counter reset
+	}
+	return cur - prev
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func truncate(s string, n int) string {
+	s = strings.ToValidUTF8(s, "")
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n])
+}
