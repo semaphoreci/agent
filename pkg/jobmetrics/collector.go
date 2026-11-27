@@ -148,6 +148,8 @@ type Collector struct {
 	pinNS   int
 	pinNE   int
 
+	logs *LogPusher
+
 	pushMu    sync.Mutex // one push at a time
 	cancel    context.CancelFunc
 	done      chan struct{}
