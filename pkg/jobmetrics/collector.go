@@ -49,6 +49,9 @@ const (
 	DefaultFlushInterval  = 10 * time.Second
 	// About 30 minutes of samples when the endpoint is unreachable.
 	DefaultMaxBuffered = 900
+	// Connection tracking is read on every this many samples (the table
+	// can be large); the samples in between repeat the last reading.
+	conntrackEvery = 5
 	// Consecutive rejected batches before the collector gives up.
 	maxConsecutiveRejects = 5
 )
@@ -129,10 +132,21 @@ type Collector struct {
 	taken       int64
 	dropped     int64
 	prev        *Counters
+	reads       int64 // counter reads, for the conntrack cadence
 	lastSampleT int64
 	token       string
-	stopped     bool // endpoint told us to stop, or too many rejects
+	tokenExp    time.Time // zero when unknown
+	finishing   bool      // the job finished: no early token refresh
+	stopped     bool      // endpoint told us to stop, or too many rejects
 	rejects     int
+
+	// A batch whose outcome is unknown (timeout, connection error, 5xx)
+	// is resent byte for byte, so a 409 on the resend means the server
+	// stored exactly that batch. pinNS and pinNE are the buffered samples
+	// and events it holds, always at the head of the buffers.
+	pinBody []byte
+	pinNS   int
+	pinNE   int
 
 	pushMu    sync.Mutex // one push at a time
 	cancel    context.CancelFunc
@@ -189,20 +203,32 @@ func (c *Collector) Start() {
 	})
 }
 
+// loop samples and pushes on separate goroutines, so a slow endpoint
+// never delays a sample.
 func (c *Collector) loop(ctx context.Context) {
 	defer close(c.done)
-	st := time.NewTicker(c.opts.SampleInterval)
-	ft := time.NewTicker(c.opts.FlushInterval)
-	defer st.Stop()
-	defer ft.Stop()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		every(ctx, c.opts.SampleInterval, c.sample)
+	}()
+	go func() {
+		defer wg.Done()
+		every(ctx, c.opts.FlushInterval, func() { c.push(ctx) })
+	}()
+	wg.Wait()
+}
+
+func every(ctx context.Context, d time.Duration, fn func()) {
+	t := time.NewTicker(d)
+	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-st.C:
-			c.sample()
-		case <-ft.C:
-			c.push(ctx)
+		case <-t.C:
+			fn()
 		}
 	}
 }
@@ -269,6 +295,7 @@ func (c *Collector) stop(timeout time.Duration) {
 	<-done
 	c.sample()
 	c.mu.Lock()
+	c.finishing = true
 	taken, dropped := c.taken, c.dropped
 	c.addEvent(Event{Type: "job_finished", T: c.opts.Now().UnixMilli(), SamplesTaken: &taken, SamplesDropped: &dropped})
 	c.mu.Unlock()
@@ -301,12 +328,19 @@ func (c *Collector) Stats() (taken, dropped int64) {
 func (c *Collector) addEvent(e Event) {
 	if len(c.events) >= c.opts.MaxBuffered {
 		c.events = c.events[1:]
+		if c.pinNE > 0 {
+			c.pinNE--
+		}
 	}
 	c.events = append(c.events, e)
 }
 
 func (c *Collector) sample() {
-	cur, err := c.opts.FS.Read()
+	c.mu.Lock()
+	withConntrack := c.reads%conntrackEvery == 0
+	c.reads++
+	c.mu.Unlock()
+	cur, err := c.opts.FS.read(withConntrack)
 	if err != nil {
 		log.Debugf("Job metrics: reading counters: %v", err)
 		return
@@ -321,6 +355,9 @@ func (c *Collector) sample() {
 		c.meta = &Meta{NCPU: int64(runtime.NumCPU()), MemTotal: cur.MemTotal}
 	}
 	prev := c.prev
+	if !withConntrack && prev != nil {
+		cur.Peers, cur.UDP = prev.Peers, prev.UDP
+	}
 	c.prev = cur
 	if prev == nil {
 		return
@@ -348,6 +385,9 @@ func (c *Collector) sample() {
 	if len(c.samples) >= c.opts.MaxBuffered {
 		c.samples = c.samples[1:]
 		c.dropped++
+		if c.pinNS > 0 {
+			c.pinNS--
+		}
 	}
 	c.samples = append(c.samples, s)
 }
@@ -362,15 +402,19 @@ func (c *Collector) push(ctx context.Context) bool {
 			c.mu.Unlock()
 			return true
 		}
-		if len(c.samples) == 0 && len(c.events) == 0 && (c.metaSent || c.meta == nil) {
+		pinned := c.pinBody != nil
+		if !pinned && len(c.samples) == 0 && len(c.events) == 0 && (c.metaSent || c.meta == nil) {
 			c.mu.Unlock()
 			return true
 		}
-		var meta *Meta
-		if !c.metaSent {
-			meta = c.meta
+		body := c.pinBody
+		if !pinned {
+			var meta *Meta
+			if !c.metaSent {
+				meta = c.meta
+			}
+			body, c.pinNS, c.pinNE = c.encode(meta)
 		}
-		body, ns, ne := c.encode(meta)
 		c.mu.Unlock()
 
 		res := resultDrop
@@ -379,7 +423,12 @@ func (c *Collector) push(ctx context.Context) bool {
 		}
 
 		c.mu.Lock()
+		ns, ne := c.pinNS, c.pinNE
+		c.pinBody, c.pinNS, c.pinNE = nil, 0, 0
 		switch res {
+		case resultRetry:
+			// Maybe stored: resend the same bytes next time.
+			c.pinBody, c.pinNS, c.pinNE = body, ns, ne
 		case resultOK, resultDuplicate, resultDrop:
 			c.samples = c.samples[ns:]
 			c.events = c.events[ne:]
@@ -463,7 +512,9 @@ func (c *Collector) send(ctx context.Context, body []byte) result {
 		case code == http.StatusUnauthorized:
 			continue // exchange again once
 		case code == http.StatusConflict:
-			return resultDuplicate // already stored (retried batch)
+			// Samples not newer than the stored ones: this exact batch
+			// was stored by an attempt whose answer got lost.
+			return resultDuplicate
 		case code == http.StatusUnprocessableEntity:
 			log.Warn("Job metrics: batch rejected by the server")
 			return resultDrop
@@ -479,15 +530,31 @@ func (c *Collector) send(ctx context.Context, body []byte) result {
 
 var errStop = errors.New("metrics not accepted for this job")
 
+// Ingest tokens are renewed this long before they expire, while the job
+// runs. After the job finished the exchange is refused, so the last flush
+// keeps the token it has.
+const tokenRenewBefore = 2 * time.Minute
+
 func (c *Collector) ingestToken(ctx context.Context, refresh bool) (string, error) {
 	c.mu.Lock()
-	tok := c.token
+	tok, exp, finishing := c.token, c.tokenExp, c.finishing
 	c.mu.Unlock()
-	if tok != "" && !refresh {
+	valid := tok != "" && (exp.IsZero() || time.Now().Before(exp))
+	renew := !finishing && !exp.IsZero() && time.Now().After(exp.Add(-tokenRenewBefore))
+	if tok != "" && !refresh && !renew {
 		return tok, nil
 	}
+	fresh, err := c.exchange(ctx)
+	if err != nil && !refresh && valid && !errors.Is(err, errStop) {
+		return tok, nil // early renewal failed: the current token still works
+	}
+	return fresh, err
+}
+
+func (c *Collector) exchange(ctx context.Context) (string, error) {
 	var resp struct {
-		Token string `json:"token"`
+		Token     string `json:"token"`
+		ExpiresAt int64  `json:"expires_at"`
 	}
 	code, err := c.post(ctx, c.opts.URL+"/api/v1/token/"+c.opts.JobID, c.opts.CallbackToken, nil, &resp)
 	if err != nil {
@@ -497,6 +564,10 @@ func (c *Collector) ingestToken(ctx context.Context, refresh bool) (string, erro
 	case code == http.StatusOK && resp.Token != "":
 		c.mu.Lock()
 		c.token = resp.Token
+		c.tokenExp = time.Time{}
+		if resp.ExpiresAt > 0 {
+			c.tokenExp = time.Unix(resp.ExpiresAt, 0)
+		}
 		c.mu.Unlock()
 		return resp.Token, nil
 	case code == http.StatusForbidden, code == http.StatusNotFound, code == http.StatusConflict,
