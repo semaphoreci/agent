@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/semaphoreci/agent/pkg/eventlogger"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -14,9 +17,17 @@ const (
 	LogSchemaVersion    = 1
 	MaxLogEventsPerPush = 1000
 	MaxLogBatchBytes    = 1 << 20
-	// The server rejects events larger than this; such an event is replaced
-	// by a truncated copy so the seq numbering never has a hole.
-	maxLogOutputBytes = 256 << 10
+	// Text field limits, equal to the metrics endpoint's own limits.
+	// Longer fields are cut here, on a rune boundary, ending in
+	// LogTruncatedMarker, so every event is accepted and the seq numbering
+	// never has a hole.
+	LogMaxDirectiveBytes = 64 << 10
+	LogMaxOutputBytes    = 256 << 10
+	LogMaxResultBytes    = 64
+	LogTruncatedMarker   = " [truncated]"
+	// A single encoded event must also fit in a batch: escaping can make an
+	// output's JSON up to 6x its bytes (control characters as \u00XX).
+	maxLogEventBytes = MaxLogBatchBytes - 1024
 	// Bounded memory: past this the pusher stops streaming. The local log
 	// file stays complete and is archived as before.
 	DefaultMaxLogBuffered = 8 << 20
@@ -59,12 +70,9 @@ func (p *LogPusher) LogEvent(event interface{}) {
 	if p == nil {
 		return
 	}
-	line, err := json.Marshal(event)
+	line, err := encodeEvent(event)
 	if err != nil {
 		return
-	}
-	if len(line) > maxLogOutputBytes {
-		line = truncateEvent(line)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -82,36 +90,51 @@ func (p *LogPusher) LogEvent(event interface{}) {
 	p.next++
 }
 
-// truncateEvent keeps an oversized output event's head so the seq stays
-// contiguous; anything else oversized becomes an empty output event.
-func truncateEvent(line []byte) []byte {
-	var m map[string]interface{}
-	if json.Unmarshal(line, &m) != nil {
-		return line
-	}
-	if out, ok := m["output"].(string); ok {
-		cut := maxLogOutputBytes / 2
-		for cut > 0 && !utf8Start(out[cut]) {
-			cut--
+// encodeEvent marshals an event exactly like the file backend, after
+// cutting its text fields to the server's limits. Events within the limits
+// are encoded byte for byte as the file backend writes them.
+func encodeEvent(event interface{}) ([]byte, error) {
+	switch e := event.(type) {
+	case *eventlogger.CommandStartedEvent:
+		c := *e
+		c.Directive = clip(c.Directive, LogMaxDirectiveBytes)
+		event = &c
+	case *eventlogger.CommandFinishedEvent:
+		c := *e
+		c.Directive = clip(c.Directive, LogMaxDirectiveBytes)
+		event = &c
+	case *eventlogger.JobFinishedEvent:
+		c := *e
+		c.Result = clip(c.Result, LogMaxResultBytes)
+		event = &c
+	case *eventlogger.CommandOutputEvent:
+		c := *e
+		c.Output = clip(c.Output, LogMaxOutputBytes)
+		line, err := json.Marshal(&c)
+		// Escaping can still push the encoded line past a batch: cut more.
+		for limit := len(c.Output) / 2; err == nil && len(line) > maxLogEventBytes && limit > 0; limit /= 2 {
+			c.Output = clip(e.Output, limit)
+			line, err = json.Marshal(&c)
 		}
-		m["output"] = out[:cut]
-		if b, err := marshalOutput(m); err == nil {
-			return b
-		}
+		return line, err
 	}
-	return line
+	return json.Marshal(event)
 }
 
-func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
-
-// marshalOutput re-encodes a cmd_output with the agent's field order.
-func marshalOutput(m map[string]interface{}) ([]byte, error) {
-	ts, _ := m["timestamp"].(float64)
-	return json.Marshal(struct {
-		Event     string `json:"event"`
-		Timestamp int    `json:"timestamp"`
-		Output    string `json:"output"`
-	}{Event: "cmd_output", Timestamp: int(ts), Output: m["output"].(string)})
+// clip mirrors the server's logs.Clip: unchanged when it fits, else the
+// longest rune-whole prefix that fits with LogTruncatedMarker.
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max - len(LogTruncatedMarker)
+	if cut < 0 {
+		cut = 0
+	}
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + LogTruncatedMarker
 }
 
 // Stop pushes what is left, bounded by timeout. Call it after the job's

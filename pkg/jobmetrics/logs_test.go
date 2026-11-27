@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/semaphoreci/agent/pkg/eventlogger"
 	"github.com/stretchr/testify/assert"
@@ -82,6 +83,14 @@ func (f *fakeLogs) handle(w http.ResponseWriter, r *http.Request) {
 		if b.Seq > next {
 			_, _ = fmt.Fprintf(w, `{%s"logs":{"status":409,"next_seq":%d}}`, m, next)
 			return
+		}
+		for _, e := range b.Events {
+			var ev struct{ Directive, Output, Result string }
+			_ = json.Unmarshal(e, &ev)
+			if len(ev.Directive) > LogMaxDirectiveBytes || len(ev.Output) > LogMaxOutputBytes || len(ev.Result) > LogMaxResultBytes {
+				_, _ = fmt.Fprintf(w, `{%s"logs":{"status":422}}`, m)
+				return
+			}
 		}
 		for i, e := range b.Events {
 			if b.Seq+int64(i) >= next {
@@ -223,7 +232,7 @@ func Test__BuffersAreBoundedAndBatchesRespectLimits(t *testing.T) {
 	require.True(t, p.c.push(t.Context()))
 	got := srv.lines()
 	require.Len(t, got, MaxLogEventsPerPush+11)
-	assert.LessOrEqual(t, len(got[0]), maxLogOutputBytes)
+	assert.LessOrEqual(t, len(got[0]), LogMaxOutputBytes+100)
 	assert.True(t, strings.HasPrefix(got[0], `{"event":"cmd_output","timestamp":1,"output":"xxx`))
 	srv.mu.Lock()
 	assert.GreaterOrEqual(t, srv.pushes, 2, "split at the event count limit")
@@ -315,4 +324,67 @@ func Test__StoppedLogsKeepMetricsGoing(t *testing.T) {
 func Test__DefaultCadenceIsOneSecond(t *testing.T) {
 	assert.Equal(t, time.Second, DefaultFlushInterval)
 	assert.Equal(t, 2*time.Second, DefaultSampleInterval)
+}
+
+func Test__LongCommandKeepsTheLogStreaming(t *testing.T) {
+	srv := newFakeLogs(t) // 422s any text field over the server limits
+	p := newTestPusher(t, srv.server.URL)
+	dir := strings.Repeat("d", LogMaxDirectiveBytes+1)
+	p.LogEvent(&eventlogger.CommandStartedEvent{Event: "cmd_started", Timestamp: 1, Directive: dir})
+	p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 1, Output: strings.Repeat("é", LogMaxOutputBytes)})
+	p.LogEvent(&eventlogger.CommandFinishedEvent{Event: "cmd_finished", Timestamp: 2, Directive: dir, ExitCode: 0, StartedAt: 1, FinishedAt: 2})
+	p.LogEvent(&eventlogger.JobFinishedEvent{Event: "job_finished", Timestamp: 3, Result: strings.Repeat("r", 100)})
+	require.True(t, p.c.push(t.Context()))
+	p.mu.Lock()
+	assert.False(t, p.stopped, "streaming continues")
+	p.mu.Unlock()
+	got := srv.lines()
+	require.Len(t, got, 4)
+	for _, l := range got {
+		var ev struct{ Directive, Output, Result string }
+		require.NoError(t, json.Unmarshal([]byte(l), &ev))
+		for _, f := range []string{ev.Directive, ev.Output, ev.Result} {
+			if f != "" {
+				assert.True(t, strings.HasSuffix(f, LogTruncatedMarker), "cut, not dropped")
+				assert.True(t, utf8.ValidString(f))
+			}
+		}
+	}
+}
+
+func Test__EscapedOutputStillFitsABatch(t *testing.T) {
+	srv := newFakeLogs(t)
+	p := newTestPusher(t, srv.server.URL)
+	// 256 KiB of control characters encodes to ~1.5 MiB of JSON.
+	p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 1, Output: strings.Repeat("\x01", LogMaxOutputBytes)})
+	p.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 2, Output: "after\n"})
+	require.True(t, p.c.push(t.Context()))
+	got := srv.lines()
+	require.Len(t, got, 2)
+	assert.LessOrEqual(t, len(got[0]), MaxLogBatchBytes)
+	assert.Contains(t, got[1], "after")
+}
+
+func Test__EventsWithinLimitsAreUnchanged(t *testing.T) {
+	for _, e := range []interface{}{
+		&eventlogger.CommandStartedEvent{Event: "cmd_started", Timestamp: 1, Directive: strings.Repeat("d", LogMaxDirectiveBytes)},
+		&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 1, Output: strings.Repeat("o", LogMaxOutputBytes)},
+		&eventlogger.CommandFinishedEvent{Event: "cmd_finished", Timestamp: 2, Directive: "make", ExitCode: 2, StartedAt: 1, FinishedAt: 2},
+		&eventlogger.JobFinishedEvent{Event: "job_finished", Timestamp: 3, Result: "passed"},
+		&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 0},
+	} {
+		want, _ := json.Marshal(e)
+		got, err := encodeEvent(e)
+		require.NoError(t, err)
+		assert.Equal(t, string(want), string(got), "byte for byte the file backend line")
+	}
+}
+
+// The server applies the same limits and marker.
+// Changing one side means changing both.
+func Test__LogLimitsMatchTheServer(t *testing.T) {
+	assert.Equal(t, 64<<10, LogMaxDirectiveBytes)
+	assert.Equal(t, 256<<10, LogMaxOutputBytes)
+	assert.Equal(t, 64, LogMaxResultBytes)
+	assert.Equal(t, " [truncated]", LogTruncatedMarker)
 }
