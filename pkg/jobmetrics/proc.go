@@ -2,6 +2,7 @@ package jobmetrics
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,6 +41,12 @@ var DefaultFS = ProcFS{Proc: "/proc", Sys: "/sys"}
 // Read returns the current counters. CPU and memory are required; disk,
 // network and connection tracking are best effort (zero when unreadable).
 func (fs ProcFS) Read() (*Counters, error) {
+	return fs.read(true)
+}
+
+// read skips connection tracking when conntrack is false (Peers and UDP
+// stay zero): the table can be large, so callers read it less often.
+func (fs ProcFS) read(conntrack bool) (*Counters, error) {
 	c := &Counters{}
 	if err := fs.readCPU(c); err != nil {
 		return nil, err
@@ -49,7 +56,9 @@ func (fs ProcFS) Read() (*Counters, error) {
 	}
 	fs.readDisk(c)
 	fs.readNet(c)
-	fs.readConntrack(c)
+	if conntrack {
+		fs.readConntrack(c)
+	}
 	return c, nil
 }
 
@@ -204,6 +213,8 @@ const maxConntrackLines = 65536
 
 // readConntrack counts distinct remote addresses of tracked connections and
 // UDP flows. Best effort: the table is only readable with enough privileges.
+// Lines are scanned as bytes, without splitting them into fields, since the
+// table can hold tens of thousands of entries.
 func (fs ProcFS) readConntrack(c *Counters) {
 	f, err := os.Open(filepath.Join(fs.Proc, "net", "nf_conntrack"))
 	if err != nil {
@@ -213,28 +224,53 @@ func (fs ProcFS) readConntrack(c *Counters) {
 	peers := map[string]struct{}{}
 	s := bufio.NewScanner(f)
 	for n := 0; s.Scan() && n < maxConntrackLines; n++ {
-		fields := strings.Fields(s.Text())
-		isUDP := false
-		for i, fld := range fields {
-			if i == 2 && fld == "udp" {
-				isUDP = true
-			}
-			// The first dst= is the original direction's destination.
-			if strings.HasPrefix(fld, "dst=") {
-				ip := fld[4:]
-				if !isLocal(ip) {
-					peers[ip] = struct{}{}
-				}
-				break
-			}
-		}
-		if isUDP {
+		line := s.Bytes()
+		// "ipv4     2 udp      17 ...": the protocol is the third field.
+		if bytes.Equal(field(line, 2), udpProto) {
 			c.UDP++
+		}
+		// The first dst= is the original direction's destination.
+		i := bytes.Index(line, dstKey)
+		if i < 0 {
+			continue
+		}
+		ip := line[i+len(dstKey):]
+		if j := bytes.IndexByte(ip, ' '); j >= 0 {
+			ip = ip[:j]
+		}
+		if len(ip) == 0 || isLocal(ip) {
+			continue
+		}
+		if _, ok := peers[string(ip)]; !ok { // the lookup does not allocate
+			peers[string(ip)] = struct{}{}
 		}
 	}
 	c.Peers = int64(len(peers))
 }
 
-func isLocal(ip string) bool {
-	return strings.HasPrefix(ip, "127.") || ip == "::1"
+var (
+	udpProto = []byte("udp")
+	dstKey   = []byte(" dst=")
+)
+
+// field returns the n-th space separated field of line (from 0), or nil.
+func field(line []byte, n int) []byte {
+	for i := 0; ; i++ {
+		line = bytes.TrimLeft(line, " ")
+		if len(line) == 0 {
+			return nil
+		}
+		end := bytes.IndexByte(line, ' ')
+		if end < 0 {
+			end = len(line)
+		}
+		if i == n {
+			return line[:end]
+		}
+		line = line[end:]
+	}
+}
+
+func isLocal(ip []byte) bool {
+	return bytes.HasPrefix(ip, []byte("127.")) || string(ip) == "::1"
 }

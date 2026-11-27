@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,12 @@ type fakeIngest struct {
 	ingest    func(n int, token string) int
 	pushes    int
 	server    *httptest.Server
+
+	lastT      int64    // newest stored sample, for the server's stale rule (409)
+	bodies     [][]byte // every push body, in order
+	expiresAt  func() int64
+	loseAnswer func(n int) bool // store push n, then drop the connection
+	delay      time.Duration    // before answering a push
 }
 
 func newFakeIngest(t *testing.T) *fakeIngest {
@@ -59,22 +67,45 @@ func (f *fakeIngest) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(code)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"token":"ingest-%d","expires_at":0}`, f.exchanges)
+		var exp int64
+		if f.expiresAt != nil {
+			exp = f.expiresAt()
+		}
+		_, _ = fmt.Fprintf(w, `{"token":"ingest-%d","expires_at":%d}`, f.exchanges, exp)
 	case "/api/v1/metrics/" + testJobID:
+		if f.delay > 0 {
+			f.mu.Unlock()
+			time.Sleep(f.delay)
+			f.mu.Lock()
+		}
 		f.pushes++
 		body, _ := io.ReadAll(r.Body)
+		f.bodies = append(f.bodies, body)
 		f.tokens = append(f.tokens, auth)
 		code := f.ingest(f.pushes, auth)
 		if code == http.StatusNoContent {
 			var b batch
 			dec := json.NewDecoder(strings.NewReader(string(body)))
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&b); err != nil {
+			switch err := dec.Decode(&b); {
+			case err != nil:
 				code = http.StatusUnprocessableEntity
-			} else {
+			case len(b.Samples) > 0 && f.lastT > 0 && b.Samples[0].T-f.lastT < 1000:
+				code = http.StatusConflict
+			default:
 				f.batches = append(f.batches, b)
 				f.sizes = append(f.sizes, len(body))
+				if len(b.Samples) > 0 {
+					f.lastT = b.Samples[len(b.Samples)-1].T
+				}
 			}
+		}
+		if code == http.StatusNoContent && f.loseAnswer != nil && f.loseAnswer(f.pushes) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
 		}
 		w.WriteHeader(code)
 	default:
@@ -544,4 +575,179 @@ func Test__GoneFromExchangeStopsWithoutRetries(t *testing.T) {
 	assert.True(t, c.stopped)
 	c.sample()
 	assert.Empty(t, c.samples)
+}
+
+func Test__ResendAfterALostAnswerKeepsEverySampleOnce(t *testing.T) {
+	srv := newFakeIngest(t)
+	srv.loseAnswer = func(n int) bool { return n == 1 } // stored, answer lost
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, nil)
+	c.sample()
+	c.CommandStarted("one")
+	c.sample()
+	c.sample()
+	assert.False(t, c.push(t.Context()), "outcome unknown")
+	require.NotNil(t, c.pinBody)
+
+	// More data arrives before the next push.
+	c.CommandFinished(0)
+	c.CommandStarted("two")
+	c.sample()
+	c.sample()
+	c.CommandFinished(1)
+	require.True(t, c.push(t.Context()))
+
+	_, _, batches := srv.snapshot()
+	srv.mu.Lock()
+	bodies := srv.bodies
+	srv.mu.Unlock()
+	require.GreaterOrEqual(t, len(bodies), 3)
+	assert.Equal(t, bodies[0], bodies[1], "the unknown batch is resent byte for byte")
+
+	var ts []int64
+	var events []string
+	for _, b := range batches {
+		for _, s := range b.Samples {
+			ts = append(ts, s.T)
+		}
+		for _, e := range b.Events {
+			events = append(events, e.Type)
+		}
+	}
+	assert.Len(t, ts, 4, "every sample stored once")
+	for i := 1; i < len(ts); i++ {
+		assert.Greater(t, ts[i], ts[i-1])
+	}
+	assert.Equal(t, []string{"cmd_started", "cmd_finished", "cmd_started", "cmd_finished"}, events)
+	assert.Empty(t, c.samples)
+	assert.Empty(t, c.events)
+	assert.Nil(t, c.pinBody)
+}
+
+func Test__UnknownBatchSurvivesBufferEviction(t *testing.T) {
+	srv := newFakeIngest(t)
+	srv.loseAnswer = func(n int) bool { return n == 1 }
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, func(o *Options) { o.MaxBuffered = 3 })
+	c.sample()
+	c.sample()
+	c.sample()
+	assert.False(t, c.push(t.Context()))
+	require.Equal(t, 2, c.pinNS)
+	for i := 0; i < 5; i++ { // evicts the pinned samples from the buffer
+		c.sample()
+	}
+	assert.Equal(t, 0, c.pinNS)
+	require.True(t, c.push(t.Context()))
+	_, _, batches := srv.snapshot()
+	n := 0
+	for _, b := range batches {
+		n += len(b.Samples)
+	}
+	assert.Equal(t, 2+3, n, "the first batch plus what the buffer kept")
+}
+
+func Test__ConflictWithoutAResendDropsTheBatch(t *testing.T) {
+	srv := newFakeIngest(t)
+	srv.ingest = func(int, string) int { return http.StatusConflict }
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, nil)
+	c.sample()
+	c.sample()
+	assert.True(t, c.push(t.Context()))
+	assert.Empty(t, c.samples)
+	assert.False(t, c.stopped, "409 is not a reject")
+}
+
+func Test__SlowEndpointDoesNotDelaySampling(t *testing.T) {
+	srv := newFakeIngest(t)
+	srv.delay = 400 * time.Millisecond
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, func(o *Options) {
+		o.SampleInterval = 10 * time.Millisecond
+		o.FlushInterval = 10 * time.Millisecond
+	})
+	c.Start()
+	time.Sleep(800 * time.Millisecond)
+	taken, _ := c.Stats()
+	c.Stop(2 * time.Second)
+	// One loop would take a sample only between pushes: about 2 here.
+	assert.Greater(t, taken, int64(30))
+}
+
+func Test__IngestTokenIsRenewedBeforeItExpiresWhileTheJobRuns(t *testing.T) {
+	srv := newFakeIngest(t)
+	// Every token expires within the renewal window.
+	srv.expiresAt = func() int64 { return time.Now().Add(time.Minute).Unix() }
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, nil)
+	c.sample()
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	exchanges, _, _ := srv.snapshot()
+	assert.Equal(t, 2, exchanges, "renewed early")
+
+	// After the job finished, the exchange is refused: keep the token.
+	c.mu.Lock()
+	c.finishing = true
+	c.mu.Unlock()
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	exchanges, _, _ = srv.snapshot()
+	assert.Equal(t, 2, exchanges)
+
+	// A failed early renewal falls back to the token that still works.
+	c.mu.Lock()
+	c.finishing = false
+	c.mu.Unlock()
+	srv.mu.Lock()
+	srv.exchange = func(int) int { return http.StatusInternalServerError }
+	srv.mu.Unlock()
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	assert.Equal(t, "ingest-2", srv.tokens[len(srv.tokens)-1])
+}
+
+func Test__ConntrackIsReadEveryFewSamples(t *testing.T) {
+	f := newFakeFS(t)
+	f.write("proc/net/nf_conntrack", "ipv4 2 udp 17 29 src=10.0.0.5 dst=8.8.8.8 sport=3 dport=53\n")
+	c := newTestCollector(t, "http://unused", f, nil)
+	c.sample() // read 0: conntrack
+	f.write("proc/net/nf_conntrack", "")
+	for i := 0; i < conntrackEvery-1; i++ {
+		c.sample()
+	}
+	for _, s := range c.samples {
+		assert.Equal(t, int64(1), s.Peers, "repeats the last reading")
+		assert.Equal(t, int64(1), s.UDP)
+	}
+	c.sample() // read 5: conntrack again
+	last := c.samples[len(c.samples)-1]
+	assert.Zero(t, last.Peers)
+	assert.Zero(t, last.UDP)
+}
+
+func BenchmarkReadConntrack(b *testing.B) {
+	root := b.TempDir()
+	var sb strings.Builder
+	for i := 0; i < maxConntrackLines; i++ {
+		fmt.Fprintf(&sb, "ipv4     2 tcp      6 431999 ESTABLISHED src=10.0.0.5 dst=52.%d.%d.%d sport=%d dport=443 src=52.0.0.1 dst=10.0.0.5 sport=443 dport=1 [ASSURED] mark=0 use=1\n",
+			i%7, (i/7)%250, i%250, 30000+i%30000)
+	}
+	p := filepath.Join(root, "proc", "net", "nf_conntrack")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(sb.String()), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	fs := ProcFS{Proc: filepath.Join(root, "proc")}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var c Counters
+		fs.readConntrack(&c)
+	}
 }
