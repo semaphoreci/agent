@@ -417,7 +417,6 @@ func (job *Job) Run() {
 func (job *Job) RunWithOptions(options RunOptions) {
 	log.Infof("Running job %s", job.Request.JobID)
 	job.metrics.Start()
-	job.metrics.Logs().Start()
 	executorRunning := false
 	epiloguesExecuted := false
 	result := JobFailed
