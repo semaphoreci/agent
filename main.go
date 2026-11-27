@@ -384,6 +384,7 @@ func RunServer(httpClient *http.Client, logfile io.Writer) {
 	preJobHookPath := pflag.String(config.PreJobHookPath, "", "The path to a pre-job hook script")
 	files := pflag.StringSlice(config.Files, []string{}, "Inject files into container, when using docker compose executor")
 	exposeKvmDevice := pflag.Bool(config.ExposeKvmDevice, true, "Expose /dev/kvm device, when using docker compose executor")
+	jobMetricsURL := pflag.String(config.JobMetricsURL, "", "Base URL of the endpoint that receives the resource usage of each job. Empty disables job metrics.")
 
 	pflag.Parse()
 
@@ -405,6 +406,9 @@ func RunServer(httpClient *http.Client, logfile io.Writer) {
 	}
 
 	log.Infof("Callback retry attempts: %d", *callbackRetryAttempts)
+	if *jobMetricsURL != "" {
+		log.Infof("Job metrics: pushing to %s", *jobMetricsURL)
+	}
 
 	server.NewServer(server.ServerConfig{
 		Host:                  *host,
@@ -420,6 +424,7 @@ func RunServer(httpClient *http.Client, logfile io.Writer) {
 		FileInjections:        fileInjections,
 		CallbackRetryAttempts: *callbackRetryAttempts,
 		ExposeKvmDevice:       *exposeKvmDevice,
+		JobMetricsURL:         *jobMetricsURL,
 	}).Serve()
 }
 

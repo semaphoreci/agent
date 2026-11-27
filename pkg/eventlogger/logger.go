@@ -12,6 +12,16 @@ import (
 
 type Logger struct {
 	Backend Backend
+
+	// Observer, when set, is told about every command boundary.
+	// Set it before the job starts; it must not block.
+	Observer CommandObserver
+}
+
+// CommandObserver follows the commands a job runs.
+type CommandObserver interface {
+	CommandStarted(directive string)
+	CommandFinished(exitCode int)
 }
 
 func NewLogger(backend Backend) (*Logger, error) {
@@ -108,6 +118,10 @@ func (l *Logger) LogJobFinished(result string) {
 }
 
 func (l *Logger) LogCommandStarted(directive string) {
+	if l.Observer != nil {
+		l.Observer.CommandStarted(directive)
+	}
+
 	event := &CommandStartedEvent{
 		Timestamp: int(time.Now().Unix()),
 		Event:     "cmd_started",
@@ -134,6 +148,10 @@ func (l *Logger) LogCommandOutput(output string) {
 }
 
 func (l *Logger) LogCommandFinished(directive string, exitCode int, startedAt int, finishedAt int) {
+	if l.Observer != nil {
+		l.Observer.CommandFinished(exitCode)
+	}
+
 	event := &CommandFinishedEvent{
 		Timestamp:  int(time.Now().Unix()),
 		Event:      "cmd_finished",
