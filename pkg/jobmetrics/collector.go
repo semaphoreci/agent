@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
@@ -396,7 +397,9 @@ func (c *Collector) push(ctx context.Context) bool {
 				}
 			}
 		case resultStop:
+			// Nothing more is accepted for this job: free the buffers.
 			c.stopped = true
+			c.samples, c.events = nil, nil
 		}
 		c.mu.Unlock()
 		if res == resultRetry {
@@ -496,7 +499,9 @@ func (c *Collector) ingestToken(ctx context.Context, refresh bool) (string, erro
 		c.token = resp.Token
 		c.mu.Unlock()
 		return resp.Token, nil
-	case code == http.StatusForbidden, code == http.StatusNotFound, code == http.StatusConflict, code == http.StatusUnauthorized:
+	case code == http.StatusForbidden, code == http.StatusNotFound, code == http.StatusConflict,
+		code == http.StatusUnauthorized, code == http.StatusGone:
+		// 410: the job is finished or archived, nothing more is accepted.
 		// 409 is also "not started yet"; the job keeps running, so retry
 		// later unless the server is sure this job never gets metrics.
 		if code == http.StatusConflict {
@@ -573,8 +578,18 @@ func clampPct(v float64) float64 {
 	return v
 }
 
+// truncate makes a command text the server accepts: valid UTF-8 without
+// control characters (C0 including NUL, newlines and tabs, DEL, C1) or
+// bidirectional formatting characters, each replaced by a space, and at
+// most n characters.
 func truncate(s string, n int) string {
 	s = strings.ToValidUTF8(s, "")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return ' '
+		}
+		return r
+	}, s)
 	if utf8.RuneCountInString(s) <= n {
 		return s
 	}

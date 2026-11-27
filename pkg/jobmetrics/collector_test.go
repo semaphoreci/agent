@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -321,8 +323,8 @@ func Test__IngestAnswers(t *testing.T) {
 		{"stored", http.StatusNoContent, true, false, false},
 		{"duplicate batch is dropped", http.StatusConflict, true, false, false},
 		{"invalid batch is dropped", http.StatusUnprocessableEntity, true, false, false},
-		{"job closed stops", http.StatusGone, true, true, true},
-		{"too large stops", http.StatusRequestEntityTooLarge, true, true, true},
+		{"job closed stops", http.StatusGone, true, true, false},
+		{"too large stops", http.StatusRequestEntityTooLarge, true, true, false},
 		{"rate limited retries", http.StatusTooManyRequests, false, false, true},
 		{"server error retries", http.StatusBadGateway, false, false, true},
 	}
@@ -486,4 +488,60 @@ func Test__AgentVersionIsSanitized(t *testing.T) {
 	assert.Equal(t, "v2.6.0abcdef", agentVersion("v2.6.0 (abcdef)"))
 	assert.Equal(t, "dev", agentVersion("   "))
 	assert.Len(t, agentVersion(strings.Repeat("a", 100)), 64)
+}
+
+func Test__CommandTextIsSanitized(t *testing.T) {
+	cases := map[string]struct{ in, out string }{
+		"multi-line":   {"set -e\nmake test\r\n\tmake lint", "set -e make test   make lint"},
+		"NUL":          {"echo a\x00b", "echo a b"},
+		"DEL and C1":   {"a\x7fb\u0085c", "a b c"},
+		"bidi":         {"echo \u202egnp.exe\u202c \u2066x\u2069 \u200fy", "echo  gnp.exe   x   y"},
+		"invalid UTF8": {"ok\xff\xfe", "ok"},
+		"plain":        {"bundle exec rspec", "bundle exec rspec"},
+		"unicode kept": {"echo café ✓", "echo café ✓"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.out, truncate(tc.in, MaxTextRunes))
+		})
+	}
+
+	// The cap counts characters after sanitizing.
+	long := truncate(strings.Repeat("\n\u202e", MaxTextRunes), MaxTextRunes)
+	assert.Equal(t, strings.Repeat(" ", MaxTextRunes), long)
+}
+
+func Test__SanitizedCommandTextIsAcceptedByTheServerRule(t *testing.T) {
+	srv := newFakeIngest(t)
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, nil)
+	c.CommandStarted("make \\\n  test\x00 \u202e" + strings.Repeat("x", 500))
+	c.CommandFinished(0)
+	require.True(t, c.push(t.Context()))
+
+	_, _, batches := srv.snapshot()
+	require.Len(t, batches, 1)
+	text := *batches[0].Events[0].Text
+	assert.LessOrEqual(t, utf8.RuneCountInString(text), MaxTextRunes)
+	for _, r := range text {
+		assert.False(t, unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r), "rune %U", r)
+	}
+	assert.True(t, strings.HasPrefix(text, "make \\   test  "))
+}
+
+func Test__GoneFromExchangeStopsWithoutRetries(t *testing.T) {
+	srv := newFakeIngest(t)
+	srv.exchange = func(int) int { return http.StatusGone }
+	f := newFakeFS(t)
+	c := newTestCollector(t, srv.server.URL, f, nil)
+	c.Start()
+	c.sample()
+	c.Stop(5 * time.Second)
+
+	exchanges, pushes, _ := srv.snapshot()
+	assert.Equal(t, 1, exchanges, "no retry after 410")
+	assert.Zero(t, pushes)
+	assert.True(t, c.stopped)
+	c.sample()
+	assert.Empty(t, c.samples)
 }
