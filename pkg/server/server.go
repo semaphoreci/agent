@@ -56,6 +56,7 @@ type ServerConfig struct {
 	FileInjections        []config.FileInjection
 	CallbackRetryAttempts int
 	ExposeKvmDevice       bool
+	JobMetricsURL         string
 
 	// A way to execute some code before handling a POST /jobs request.
 	// Currently, only used to make tests that assert race condition scenarios more reproducible.
@@ -278,6 +279,8 @@ func (s *Server) Run(w http.ResponseWriter, r *http.Request) {
 		RefreshTokenFn:  nil,
 		UploadJobLogs:   s.resolveUploadJobsConfig(request),
 		UserAgent:       s.Config.UserAgent,
+		JobMetricsURL:   s.Config.JobMetricsURL,
+		AgentVersion:    s.Config.Version,
 	})
 
 	if err != nil {

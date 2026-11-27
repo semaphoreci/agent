@@ -18,6 +18,7 @@ const (
 	EnvVars                    = "env-vars"
 	Files                      = "files"
 	ExposeKvmDevice            = "expose-kvm-device"
+	JobMetricsURL              = "job-metrics-url"
 	FailOnMissingFiles         = "fail-on-missing-files"
 	UploadJobLogs              = "upload-job-logs"
 	FailOnPreJobHookError      = "fail-on-pre-job-hook-error"
