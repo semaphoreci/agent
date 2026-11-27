@@ -106,8 +106,9 @@ type JobOptions struct {
 	jobMetricsFS jobmetrics.ProcFS
 }
 
-// How long teardown waits for the last job metrics to be pushed.
-const jobMetricsFlushTimeout = 5 * time.Second
+// How long teardown waits for the last job metrics to be pushed. The
+// endpoint keeps accepting a finished job's metrics for a short while.
+const jobMetricsFlushTimeout = 10 * time.Second
 
 func NewJob(request *api.JobRequest, client *http.Client) (*Job, error) {
 	return NewJobWithOptions(&JobOptions{
@@ -672,11 +673,6 @@ func (job *Job) Teardown(result string, epiloguesExecuted bool, callbackRetryAtt
 		result = JobStopped
 	}
 
-	// The metrics endpoint only accepts data while the job is running,
-	// so the last metrics go out before the finished callback. Bounded:
-	// an unreachable endpoint delays teardown by the timeout at most.
-	job.metrics.Stop(jobMetricsFlushTimeout)
-
 	if job.Request.Logger.Method == eventlogger.LoggerMethodPull {
 		return result, job.teardownWithCallbacks(result, callbackRetryAttempts)
 	}
@@ -694,6 +690,13 @@ func (job *Job) Teardown(result string, epiloguesExecuted bool, callbackRetryAtt
  */
 func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) error {
 	err := job.SendFinishedCallback(result, callbackRetryAttempts)
+
+	// The last metrics go out after the finished callback, so they never
+	// delay it, and alongside the wait for the archivator. Bounded: an
+	// unreachable endpoint delays teardown_finished by the timeout at most.
+	metricsFlushed := job.flushMetrics()
+	defer func() { <-metricsFlushed }()
+
 	if err != nil {
 		log.Errorf("Could not send finished callback: %v", err)
 		return err
@@ -726,6 +729,7 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 		log.Errorf("Error closing logger: %+v", err)
 	}
 
+	<-metricsFlushed
 	err = job.SendTeardownFinishedCallback(callbackRetryAttempts)
 	if err != nil {
 		log.Errorf("Could not send teardown finished callback: %v", err)
@@ -736,11 +740,23 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 	return nil
 }
 
+// flushMetrics stops the job metrics collector in the background, pushing
+// what is left. The channel closes when it is done.
+func (job *Job) flushMetrics() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		job.metrics.Stop(jobMetricsFlushTimeout)
+	}()
+	return done
+}
+
 /*
  * For self-hosted jobs, we don't use callbacks.
  * The only thing we need to do is log the job_finished event and close the logger.
  */
 func (job *Job) teardownWithNoCallbacks(result string) error {
+	<-job.flushMetrics()
 	job.Logger.LogJobFinished(result)
 
 	// The job already finished, but executor is still open.

@@ -24,6 +24,9 @@ import (
 // metricsTestServer is the metrics endpoint and the callback receiver in one,
 // recording every call in order.
 type metricsTestServer struct {
+	hang     chan struct{} // when set, metrics calls block until it closes
+	finished time.Time     // when the finished callback arrived
+
 	mu      sync.Mutex
 	calls   []string
 	events  []string
@@ -35,6 +38,13 @@ type metricsTestServer struct {
 func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 	m := &metricsTestServer{ingest: ingest}
 	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m.hang != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			select {
+			case <-m.hang:
+			case <-r.Context().Done():
+			}
+			return
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		switch {
@@ -67,6 +77,7 @@ func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 			body, _ := io.ReadAll(r.Body)
 			m.results = append(m.results, string(body))
 			m.calls = append(m.calls, "finished")
+			m.finished = time.Now()
 		case r.URL.Path == "/teardown_finished":
 			m.calls = append(m.calls, "teardown_finished")
 		default:
@@ -134,8 +145,10 @@ func Test__JobMetricsAreFlushedBeforeTheFinishedCallback(t *testing.T) {
 
 	calls, events, results := srv.snapshot()
 	require.NotEmpty(t, calls)
-	assert.Equal(t, "exchange", calls[0])
-	assert.Equal(t, []string{"metrics job_finished", "finished", "teardown_finished"}, calls[len(calls)-3:])
+	// The finished callback never waits for metrics; teardown_finished
+	// waits for the last push.
+	assert.Equal(t, []string{"metrics job_finished", "teardown_finished"}, calls[len(calls)-2:])
+	assert.Less(t, indexOf(calls, "finished"), indexOf(calls, "metrics job_finished"))
 	assert.Equal(t, 1, strings.Count(strings.Join(calls, ","), "job_finished,"))
 
 	// Every command of the job log is a command of the metrics.
@@ -194,7 +207,8 @@ func Test__JobRunsNormallyWhenTheMetricsEndpointIsDown(t *testing.T) {
 			calls, _, results := srv.snapshot()
 			require.Len(t, results, 1)
 			assert.Contains(t, results[0], `"result": "passed"`)
-			assert.Equal(t, []string{"finished", "teardown_finished"}, calls[len(calls)-2:])
+			assert.Contains(t, calls, "finished")
+			assert.Equal(t, "teardown_finished", calls[len(calls)-1])
 		})
 	}
 }
@@ -222,4 +236,63 @@ func Test__JobMetricsAreOffWithoutURLOrCallbackToken(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Nil(t, job.metrics)
+}
+
+func Test__FinishedCallbackDoesNotWaitForASlowMetricsEndpoint(t *testing.T) {
+	for name, hang := range map[string]bool{"healthy": false, "hanging": true} {
+		t.Run(name, func(t *testing.T) {
+			srv := newMetricsTestServer(t, http.StatusNoContent)
+			if hang {
+				srv.hang = make(chan struct{})
+				defer close(srv.hang)
+			}
+			testLogger, _ := eventlogger.DefaultTestLogger()
+			job, err := NewJobWithOptions(&JobOptions{
+				Request: &api.JobRequest{
+					JobID:    "job-1",
+					Commands: []api.Command{{Directive: testsupport.Output("hello")}},
+					Logger:   api.Logger{Method: eventlogger.LoggerMethodPull},
+					Callbacks: api.Callbacks{
+						Finished:         srv.server.URL + "/finished",
+						TeardownFinished: srv.server.URL + "/teardown_finished",
+						Token:            "callback-token",
+					},
+				},
+				Client:        http.DefaultClient,
+				Logger:        testLogger,
+				JobMetricsURL: srv.server.URL,
+				jobMetricsFS:  fakeProcFS(t),
+			})
+			require.NoError(t, err)
+			job.SetLogArchivalStatus(JobLogArchivalStatusCompleted)
+
+			// The finished callback follows the commands right away,
+			// whatever the endpoint does.
+			started := time.Now()
+			job.Run()
+			srv.mu.Lock()
+			finished := srv.finished
+			calls := append([]string{}, srv.calls...)
+			srv.mu.Unlock()
+			require.False(t, finished.IsZero())
+			require.NotEmpty(t, calls)
+			assert.Equal(t, "teardown_finished", calls[len(calls)-1])
+			assert.Contains(t, calls, "finished")
+			assert.Less(t, finished.Sub(started), 3*time.Second, "finished callback delayed")
+
+			// Time from the finished callback to the end of the job is the
+			// metrics flush, bounded by its timeout.
+			flush := time.Since(finished)
+			assert.Less(t, flush, jobMetricsFlushTimeout+2*time.Second)
+		})
+	}
+}
+
+func indexOf(list []string, item string) int {
+	for i, v := range list {
+		if v == item {
+			return i
+		}
+	}
+	return -1
 }
