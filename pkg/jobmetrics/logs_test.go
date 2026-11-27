@@ -388,3 +388,59 @@ func Test__LogLimitsMatchTheServer(t *testing.T) {
 	assert.Equal(t, 64, LogMaxResultBytes)
 	assert.Equal(t, " [truncated]", LogTruncatedMarker)
 }
+
+// An edge filter in front of the endpoint refuses requests whose log section
+// it does not like (403). Metrics must keep flowing without the logs.
+func Test__RefusedRequestStopsLogsButKeepsMetrics(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		var mu sync.Mutex
+		metricsOnly := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/token/"+testJobID {
+				_, _ = fmt.Fprint(w, `{"token":"t","expires_at":0}`)
+				return
+			}
+			var env map[string]json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&env)
+			if _, ok := env["logs"]; ok {
+				w.WriteHeader(code)
+				return
+			}
+			mu.Lock()
+			metricsOnly++
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"metrics":{"status":204}}`)
+		}))
+		c := newTestCollector(t, srv.URL, newFakeFS(t), nil)
+		c.Logs().LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: 1, Output: "select * from users where 1=1"})
+		c.sample()
+		c.sample()
+		assert.False(t, c.push(t.Context()), "%d: metrics pinned for a resend", code)
+		require.True(t, c.push(t.Context()), "%d", code)
+		c.sample()
+		require.True(t, c.push(t.Context()), "%d", code)
+		mu.Lock()
+		assert.Equal(t, 2, metricsOnly, "%d: metrics resent alone, then keep flowing", code)
+		mu.Unlock()
+		c.mu.Lock()
+		assert.False(t, c.stopped, "%d", code)
+		c.mu.Unlock()
+		c.Logs().mu.Lock()
+		assert.True(t, c.Logs().stopped, "%d: logs stop", code)
+		c.Logs().mu.Unlock()
+		srv.Close()
+	}
+}
+
+func Test__GoneStopsEverything(t *testing.T) {
+	srv := newFakeLogs(t)
+	srv.answer = func(int) int { return http.StatusGone }
+	c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+	c.Logs().LogEvent(&eventlogger.JobStartedEvent{Event: "job_started", Timestamp: 1})
+	c.sample()
+	c.sample()
+	require.True(t, c.push(t.Context()))
+	c.mu.Lock()
+	assert.True(t, c.stopped)
+	c.mu.Unlock()
+}
