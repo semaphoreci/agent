@@ -555,13 +555,20 @@ func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, resu
 			return metricsOutcome(ans.Metrics), lres, next
 		case http.StatusUnauthorized:
 			continue // exchange again once
-		case http.StatusGone, http.StatusForbidden:
+		case http.StatusGone:
 			log.Infof("Job metrics: server answered %d, stopping", code)
 			return resultStop, resultStop, 0
-		case http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-			// The request as a whole was refused; sections never exceed the
-			// server limits, so this is a mismatch that resending cannot fix.
+		case http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			// Refused as a whole, by the endpoint or by a filter in front of
+			// it (body size or content rules). Log content is the likely
+			// trigger and resending it gets the same answer: stop the logs
+			// (the local log is complete) and resend the metrics alone. A
+			// metrics-only request refused this way is dropped, and too many
+			// of those stop the collector.
 			log.Warnf("Job metrics: request refused (%d)", code)
+			if lbody != nil && mbody != nil {
+				return resultRetry, resultStop, 0
+			}
 			return resultDrop, resultStop, 0
 		default:
 			return resultRetry, resultRetry, 0
