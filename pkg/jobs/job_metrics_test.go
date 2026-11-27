@@ -160,7 +160,7 @@ func runJobWithMetrics(t *testing.T, callbacks *metricsTestServer, metricsURL st
 	return job
 }
 
-func Test__JobMetricsAreFlushedBeforeTheFinishedCallback(t *testing.T) {
+func Test__JobMetricsAreFlushedAfterTheFinishedCallbackBeforeTeardownFinished(t *testing.T) {
 	srv := newMetricsTestServer(t, http.StatusNoContent)
 	runJobWithMetrics(t, srv, srv.server.URL, []api.Command{
 		{Directive: testsupport.Output("hello")},
