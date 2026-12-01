@@ -12,6 +12,34 @@ import (
 
 type Logger struct {
 	Backend Backend
+
+	// Observer, when set, is told about every command boundary.
+	// Set it before the job starts; it must not block.
+	Observer CommandObserver
+
+	// Tee, when set, also receives every event written to the backend.
+	// Set it before the job starts; it must not block.
+	Tee EventTee
+}
+
+// EventTee receives a copy of every log event.
+type EventTee interface {
+	LogEvent(event interface{})
+}
+
+// write stores the event and hands a copy to the tee.
+func (l *Logger) write(event interface{}) error {
+	err := l.Backend.Write(event)
+	if l.Tee != nil {
+		l.Tee.LogEvent(event)
+	}
+	return err
+}
+
+// CommandObserver follows the commands a job runs.
+type CommandObserver interface {
+	CommandStarted(directive string)
+	CommandFinished(exitCode int)
 }
 
 func NewLogger(backend Backend) (*Logger, error) {
@@ -88,7 +116,7 @@ func (l *Logger) LogJobStarted() {
 		Event:     "job_started",
 	}
 
-	err := l.Backend.Write(event)
+	err := l.write(event)
 	if err != nil {
 		log.Errorf("Error writing job_started log: %v", err)
 	}
@@ -101,20 +129,24 @@ func (l *Logger) LogJobFinished(result string) {
 		Result:    result,
 	}
 
-	err := l.Backend.Write(event)
+	err := l.write(event)
 	if err != nil {
 		log.Errorf("Error writing job_finished log: %v", err)
 	}
 }
 
 func (l *Logger) LogCommandStarted(directive string) {
+	if l.Observer != nil {
+		l.Observer.CommandStarted(directive)
+	}
+
 	event := &CommandStartedEvent{
 		Timestamp: int(time.Now().Unix()),
 		Event:     "cmd_started",
 		Directive: directive,
 	}
 
-	err := l.Backend.Write(event)
+	err := l.write(event)
 	if err != nil {
 		log.Errorf("Error writing cmd_started log: %v", err)
 	}
@@ -127,13 +159,17 @@ func (l *Logger) LogCommandOutput(output string) {
 		Output:    output,
 	}
 
-	err := l.Backend.Write(event)
+	err := l.write(event)
 	if err != nil {
 		log.Errorf("Error writing cmd_output log: %v", err)
 	}
 }
 
 func (l *Logger) LogCommandFinished(directive string, exitCode int, startedAt int, finishedAt int) {
+	if l.Observer != nil {
+		l.Observer.CommandFinished(exitCode)
+	}
+
 	event := &CommandFinishedEvent{
 		Timestamp:  int(time.Now().Unix()),
 		Event:      "cmd_finished",
@@ -143,7 +179,7 @@ func (l *Logger) LogCommandFinished(directive string, exitCode int, startedAt in
 		FinishedAt: finishedAt,
 	}
 
-	err := l.Backend.Write(event)
+	err := l.write(event)
 	if err != nil {
 		log.Errorf("Error writing cmd_finished log: %v", err)
 	}

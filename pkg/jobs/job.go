@@ -20,6 +20,7 @@ import (
 	eventlogger "github.com/semaphoreci/agent/pkg/eventlogger"
 	executors "github.com/semaphoreci/agent/pkg/executors"
 	httputils "github.com/semaphoreci/agent/pkg/httputils"
+	"github.com/semaphoreci/agent/pkg/jobmetrics"
 	"github.com/semaphoreci/agent/pkg/kubernetes"
 	"github.com/semaphoreci/agent/pkg/listener/selfhostedapi"
 	"github.com/semaphoreci/agent/pkg/retry"
@@ -36,6 +37,7 @@ const JobStopped = "stopped"
 const MinSizeForCompression = 1024 * 1024
 const DefaultSizeForCompression = 1024 * 1024 * 100
 const MaxSizeForCompression = 1024 * 1024 * 1024
+
 // Must comfortably exceed loghub archivator's worst-case in-process retry budget
 // after a failed fetch. Loghub retries up to 10 times with attempt*1s backoff and
 // a 10s curl --max-time per attempt: backoff (1+2+...+9 = 45s) plus up to 9*10s of
@@ -73,6 +75,9 @@ type Job struct {
 
 	// Finished, but safe to read from other goroutines.
 	finished atomic.Bool
+
+	// Resource usage of the job, pushed to a metrics endpoint. Nil when disabled.
+	metrics *jobmetrics.Collector
 }
 
 type JobOptions struct {
@@ -93,7 +98,18 @@ type JobOptions struct {
 	UploadJobLogs                    string
 	RefreshTokenFn                   func() (string, error)
 	UserAgent                        string
+
+	// Base URL of the job metrics endpoint. Empty disables job metrics.
+	JobMetricsURL string
+	AgentVersion  string
+
+	// Where job metrics read /proc and /sys from. Tests only.
+	jobMetricsFS jobmetrics.ProcFS
 }
+
+// How long teardown waits for the last job metrics to be pushed. The
+// endpoint keeps accepting a finished job's metrics for a short while.
+const jobMetricsFlushTimeout = 10 * time.Second
 
 func NewJob(request *api.JobRequest, client *http.Client) (*Job, error) {
 	return NewJobWithOptions(&JobOptions{
@@ -150,6 +166,19 @@ func NewJobWithOptions(options *JobOptions) (*Job, error) {
 	}
 
 	job.Executor = executor
+	job.metrics = jobmetrics.New(jobmetrics.Options{
+		URL:           options.JobMetricsURL,
+		JobID:         options.Request.JobID,
+		CallbackToken: options.Request.Callbacks.Token,
+		AgentVersion:  options.AgentVersion,
+		UserAgent:     options.UserAgent,
+		FS:            options.jobMetricsFS,
+	})
+	if job.metrics != nil {
+		job.Logger.Observer = job.metrics
+		job.Logger.Tee = job.metrics.Logs()
+	}
+
 	return job, nil
 }
 
@@ -387,6 +416,7 @@ func (job *Job) Run() {
 
 func (job *Job) RunWithOptions(options RunOptions) {
 	log.Infof("Running job %s", job.Request.JobID)
+	job.metrics.Start()
 	executorRunning := false
 	epiloguesExecuted := false
 	result := JobFailed
@@ -662,12 +692,24 @@ func (job *Job) Teardown(result string, epiloguesExecuted bool, callbackRetryAtt
  */
 func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) error {
 	err := job.SendFinishedCallback(result, callbackRetryAttempts)
+
+	// The last metrics go out after the finished callback, so they never
+	// delay it, and alongside the wait for the archivator. Bounded: an
+	// unreachable endpoint delays teardown_finished by the timeout at most.
+	metricsFlushed := job.flushMetrics()
+	defer func() { <-metricsFlushed }()
+
 	if err != nil {
+		job.metrics.Logs().Stop(0)
 		log.Errorf("Could not send finished callback: %v", err)
 		return err
 	}
 
 	job.Logger.LogJobFinished(result)
+	// The streamed log gets its job_finished and goes out alongside the
+	// wait for the archivator, bounded like the metrics flush.
+	logsFlushed := job.flushLogs()
+	defer func() { <-logsFlushed }()
 	log.Debug("Waiting for archivator")
 
 	archivalStatus := job.waitForLogArchival(
@@ -694,6 +736,8 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 		log.Errorf("Error closing logger: %+v", err)
 	}
 
+	<-metricsFlushed
+	<-logsFlushed
 	err = job.SendTeardownFinishedCallback(callbackRetryAttempts)
 	if err != nil {
 		log.Errorf("Could not send teardown finished callback: %v", err)
@@ -704,12 +748,35 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 	return nil
 }
 
+// flushMetrics stops the job metrics collector in the background, pushing
+// what is left. The channel closes when it is done.
+func (job *Job) flushMetrics() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		job.metrics.Stop(jobMetricsFlushTimeout)
+	}()
+	return done
+}
+
+// flushLogs stops the log pusher in the background, pushing what is left.
+func (job *Job) flushLogs() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		job.metrics.Logs().Stop(jobMetricsFlushTimeout)
+	}()
+	return done
+}
+
 /*
  * For self-hosted jobs, we don't use callbacks.
  * The only thing we need to do is log the job_finished event and close the logger.
  */
 func (job *Job) teardownWithNoCallbacks(result string) error {
+	<-job.flushMetrics()
 	job.Logger.LogJobFinished(result)
+	<-job.flushLogs()
 
 	// The job already finished, but executor is still open.
 	// We use the open executor to upload the job logs as an artifact,
