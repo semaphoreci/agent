@@ -103,6 +103,13 @@ func (b *OutputBuffer) Flush() {
 }
 
 func (b *OutputBuffer) flush() {
+	// Sleeping while holding the lock would block Append() for the whole wait.
+	if wait := b.flushChunk(); wait {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (b *OutputBuffer) flushChunk() (wait bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -116,8 +123,7 @@ func (b *OutputBuffer) flush() {
 	 */
 	if len(b.bytes) < chunkSize && timeSinceLastAppend < OutputBufferMaxTimeSinceLastAppend {
 		log.Debugf("The output buffer has only %d bytes and the flush was %v ago - waiting...", len(b.bytes), timeSinceLastAppend)
-		time.Sleep(10 * time.Millisecond)
-		return
+		return true
 	}
 
 	log.Debugf("%d bytes in the buffer - flushing...", len(b.bytes))
@@ -168,7 +174,7 @@ func (b *OutputBuffer) flush() {
 	}
 
 	if cutLength <= 0 {
-		return
+		return false
 	}
 
 	// Avoid splitting \r\n newlines across chunks by keeping the carriage return
@@ -176,7 +182,7 @@ func (b *OutputBuffer) flush() {
 	if cutLength < len(b.bytes) && cutLength > 0 && b.bytes[cutLength-1] == '\r' && b.bytes[cutLength] == '\n' {
 		cutLength--
 		if cutLength <= 0 {
-			return
+			return false
 		}
 	}
 
@@ -188,6 +194,8 @@ func (b *OutputBuffer) flush() {
 	output := strings.Replace(string(bytes), "\r\n", "\n", -1)
 	log.Debugf("%d bytes flushed: %s", len(bytes), output)
 	b.Consumer(output)
+
+	return false
 }
 
 func (b *OutputBuffer) exponentialBackoff() *backoff.ExponentialBackOff {
