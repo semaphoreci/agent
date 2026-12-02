@@ -172,8 +172,7 @@ func Test__OutputBuffer__FlushIgnoresCharactersThatAreNotUtf8Valid(t *testing.T)
 	buffer.Append(nonUtf8Chars)
 
 	// In the output, we expect that the last broken byte is not returned initially.
-	time.Sleep(10 * time.Millisecond)
-	assert.Equal(t, strings.Join(output, ""), input)
+	assert.Eventually(t, func() bool { return strings.Join(output, "") == input }, 80*time.Millisecond, time.Millisecond)
 	require.NoError(t, buffer.Close())
 }
 
@@ -224,4 +223,26 @@ func Test__OutputBuffer__DoesNotWaitForeverForOutputToBeFlushed(t *testing.T) {
 	// deadline - and then returns the deadline error rather than draining the rest.
 	err := buffer.Close()
 	assert.ErrorContains(t, err, "context deadline exceeded")
+}
+
+func Test__OutputBuffer__AppendIsNotBlockedWhileWaitingForMoreOutput(t *testing.T) {
+	buffer, _ := NewOutputBuffer(func(string) {})
+
+	// Too short to be flushed, so the flusher keeps waiting for more output.
+	buffer.Append([]byte("aaa"))
+	time.Sleep(30 * time.Millisecond)
+
+	var slowest time.Duration
+	for i := 0; i < 10; i++ {
+		start := time.Now()
+		buffer.Append([]byte("a"))
+		if elapsed := time.Since(start); elapsed > slowest {
+			slowest = elapsed
+		}
+
+		time.Sleep(3 * time.Millisecond)
+	}
+
+	assert.Less(t, slowest, 5*time.Millisecond)
+	require.NoError(t, buffer.Close())
 }
