@@ -353,9 +353,9 @@ func (p *Process) writeCommandToFile(cmdFilePath, command string) error {
 const ReadBufferSize = 64 * 1024
 
 func (p *Process) readNonPTY(reader *io.PipeReader, done chan bool) {
+	buffer := make([]byte, ReadBufferSize)
 	for {
 		log.Debug("Reading started")
-		buffer := make([]byte, ReadBufferSize)
 		n, err := reader.Read(buffer)
 		if err != nil && err != io.EOF {
 			log.Errorf("Error while reading. Error: %v", err)

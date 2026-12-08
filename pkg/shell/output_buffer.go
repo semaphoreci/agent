@@ -89,6 +89,9 @@ func (b *OutputBuffer) Append(bytes []byte) {
 
 // Close tells the aggregator no more bytes are coming and waits
 // until everything buffered was handed to the consumer.
+// If that takes longer than the flush timeout, Close returns an error but the
+// aggregator keeps going, so the consumer may still be called after Close
+// returned (for example, against a logger that is already closed).
 func (b *OutputBuffer) Close() error {
 	if !b.closed {
 		b.closed = true
@@ -104,7 +107,7 @@ func (b *OutputBuffer) Close() error {
 	case <-b.done:
 		return nil
 	case <-timer.C:
-		return fmt.Errorf("output not fully flushed after %v: context deadline exceeded", b.flushTimeout)
+		return fmt.Errorf("output not fully flushed after %v", b.flushTimeout)
 	}
 }
 

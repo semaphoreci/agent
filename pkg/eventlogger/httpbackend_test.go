@@ -503,6 +503,71 @@ func Test__ExecutesOnCloseCallback(t *testing.T) {
 	mockServer.Close()
 }
 
+func Test__OnCloseReportsTrimmedWhenFlushingGivesUp(t *testing.T) {
+	var requests atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// accepts the first two batches, then never answers again
+		if requests.Add(1) <= 2 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	httpBackend, err := NewHTTPBackend(HTTPBackendConfig{
+		URL:                   server.URL,
+		Token:                 "token",
+		RefreshTokenFn:        func() (string, error) { return "", nil },
+		LinesPerRequest:       2,
+		FlushTimeoutInSeconds: 1,
+	})
+
+	require.NoError(t, err)
+	require.NoError(t, httpBackend.Open())
+	generateLogEvents(t, 10, httpBackend)
+
+	var trimmed *bool
+	require.NoError(t, httpBackend.CloseWithOptions(CloseOptions{OnClose: func(v bool) { trimmed = &v }}))
+
+	require.NotNil(t, trimmed)
+	assert.True(t, *trimmed, "a log the server does not fully have must go up as an artifact")
+	assert.Less(t, httpBackend.pushed.Load(), int64(14))
+}
+
+func Test__OnCloseReportsNotTrimmedWhenEverythingIsPushed(t *testing.T) {
+	mockServer := testsupport.NewLoghubMockServer()
+	mockServer.Init()
+	defer mockServer.Close()
+
+	httpBackend, err := NewHTTPBackend(HTTPBackendConfig{
+		URL:                   mockServer.URL(),
+		Token:                 "token",
+		RefreshTokenFn:        func() (string, error) { return "", nil },
+		LinesPerRequest:       2,
+		FlushTimeoutInSeconds: 10,
+		UserAgent:             fmt.Sprintf("SemaphoreAgent/%s", testsupport.AgentVersionExpected),
+	})
+
+	require.NoError(t, err)
+	require.NoError(t, httpBackend.Open())
+	generateLogEvents(t, 10, httpBackend)
+
+	var trimmed *bool
+	require.NoError(t, httpBackend.CloseWithOptions(CloseOptions{OnClose: func(v bool) { trimmed = &v }}))
+
+	require.NotNil(t, trimmed)
+	assert.False(t, *trimmed)
+	assert.Equal(t, int64(14), httpBackend.pushed.Load())
+}
+
 func Test__TokenIsRefreshed(t *testing.T) {
 	mockServer := testsupport.NewLoghubMockServer()
 	mockServer.Init()
@@ -635,7 +700,10 @@ func newHTTPBackendWithoutPush(t *testing.T, url string, refreshTokenFn func() (
 	require.NoError(t, err)
 
 	require.NoError(t, httpBackend.Open())
-	t.Cleanup(func() { assert.NoError(t, httpBackend.fileBackend.Close()) })
+	t.Cleanup(func() {
+		httpBackend.cancel()
+		assert.NoError(t, httpBackend.fileBackend.Close())
+	})
 	return httpBackend
 }
 

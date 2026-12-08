@@ -351,7 +351,7 @@ func Test__OutputBuffer__DoesNotWaitForeverForOutputToBeFlushed(t *testing.T) {
 
 	start := time.Now()
 	err := buffer.Close()
-	assert.ErrorContains(t, err, "context deadline exceeded")
+	assert.ErrorContains(t, err, "output not fully flushed")
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
 

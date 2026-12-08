@@ -69,7 +69,6 @@ type logBatch struct {
 	startFrom     int
 	nextStartFrom int
 	nextOffset    int64
-	full          bool
 	body          []byte
 }
 
@@ -325,17 +324,12 @@ func (l *HTTPBackend) readBatch(offset int64, startFrom int) (logBatch, error) {
 		}
 
 		if body.Len() > 0 && body.Len()+len(event) > l.maxBytesPerRequest {
-			batch.full = true
 			break
 		}
 
 		body.Write(event)
 		batch.nextStartFrom++
 		batch.nextOffset += int64(len(event))
-	}
-
-	if batch.nextStartFrom-startFrom >= l.config.LinesPerRequest {
-		batch.full = true
 	}
 
 	batch.body = body.Bytes()
@@ -415,7 +409,6 @@ func splitBatch(batch logBatch, limit int) (logBatch, logBatch) {
 	part := logBatch{
 		startFrom:     batch.startFrom,
 		nextStartFrom: batch.startFrom + events,
-		full:          batch.full,
 		body:          batch.body[:cut],
 	}
 
@@ -423,7 +416,6 @@ func splitBatch(batch logBatch, limit int) (logBatch, logBatch) {
 		startFrom:     part.nextStartFrom,
 		nextStartFrom: batch.nextStartFrom,
 		nextOffset:    batch.nextOffset,
-		full:          batch.full,
 		body:          batch.body[cut:],
 	}
 
@@ -627,9 +619,10 @@ func (l *HTTPBackend) CloseWithOptions(options CloseOptions) error {
 	 */
 	l.flushOnce.Do(func() { close(l.flushing) })
 
+	pushedAll := true
 	if l.started {
 		log.Printf("Waiting for all logs to be flushed...")
-		_ = l.waitForPush()
+		pushedAll = l.waitForPush()
 
 		// Stop both goroutines before the file goes away.
 		l.cancel()
@@ -639,8 +632,10 @@ func (l *HTTPBackend) CloseWithOptions(options CloseOptions) error {
 
 	l.cancel()
 
+	// If we gave up before the server had every event, the log on the server
+	// is incomplete: treat it as trimmed, so the full log goes up as an artifact.
 	if options.OnClose != nil {
-		options.OnClose(l.useArtifact.Load())
+		options.OnClose(l.useArtifact.Load() || !pushedAll)
 	}
 
 	return l.fileBackend.Close()
