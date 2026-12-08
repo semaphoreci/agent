@@ -101,3 +101,33 @@ func Benchmark__GeneratePlainLogs(b *testing.B) {
 
 	require.NoError(b, logger.Close())
 }
+
+func Test__GeneratePlainLogsWithLargeOutputEvents(t *testing.T) {
+	tmpFileName := filepath.Join(os.TempDir(), fmt.Sprintf("logs_%d.json", time.Now().UnixNano()))
+	backend, _ := NewFileBackend(tmpFileName, DefaultMaxSizeInBytes)
+	require.Nil(t, backend.Open())
+	logger, _ := NewLogger(backend)
+
+	// A full 64 KB output chunk of control bytes, which JSON escapes to ~6x
+	// its size, then a plain 64 KB chunk and a small one.
+	controls := strings.Repeat("\x01", 64*1024)
+	plain := strings.Repeat("a", 64*1024-1) + "\n"
+	small := "done\n"
+
+	now := int(time.Now().Unix())
+	require.NoError(t, backend.Write(&JobStartedEvent{Timestamp: now, Event: "job_started"}))
+	require.NoError(t, backend.Write(&CommandStartedEvent{Timestamp: now, Event: "cmd_started", Directive: "big"}))
+	for _, o := range []string{controls, plain, small} {
+		require.NoError(t, backend.Write(&CommandOutputEvent{Timestamp: now, Event: "cmd_output", Output: o}))
+	}
+
+	file, err := logger.GeneratePlainTextFile()
+	require.NoError(t, err)
+	defer os.Remove(file)
+
+	content, err := os.ReadFile(file)
+	require.NoError(t, err)
+	assert.Equal(t, "big\n"+controls+plain+small, string(content))
+
+	assert.NoError(t, logger.Close())
+}

@@ -2,6 +2,7 @@ package eventlogger
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,20 +37,26 @@ func (l *FileBackend) Open() error {
 }
 
 func (l *FileBackend) Write(event interface{}) error {
+	_, err := l.write(event)
+	return err
+}
+
+// write appends one event as a JSON line and returns the bytes written.
+func (l *FileBackend) write(event interface{}) (int, error) {
 	jsonBytes, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	jsonBytes = append(jsonBytes, '\n')
 
-	_, err = l.file.Write(jsonBytes)
+	n, err := l.file.Write(jsonBytes)
 	if err != nil {
-		return err
+		return n, err
 	}
 
 	log.Debugf("%s", jsonBytes)
 
-	return nil
+	return n, nil
 }
 
 func (l *FileBackend) Close() error {
@@ -97,18 +104,27 @@ func (l *FileBackend) Iterate(fn func([]byte) error) error {
 
 	defer fd.Close()
 
-	scanner := bufio.NewScanner(fd)
-	for scanner.Scan() {
-		if len(scanner.Bytes()) == 0 {
-			continue
+	// No bufio.Scanner here: its 64 KB token limit is smaller than a full
+	// cmd_output event (64 KB of output, JSON-escaped, plus the envelope).
+	reader := bufio.NewReader(fd)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return err
 		}
 
-		if err := fn(scanner.Bytes()); err != nil {
-			return fmt.Errorf("error processing event: %v", err)
+		line = bytes.TrimSuffix(line, []byte("\n"))
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) > 0 {
+			if fnErr := fn(line); fnErr != nil {
+				return fmt.Errorf("error processing event: %v", fnErr)
+			}
+		}
+
+		if err == io.EOF {
+			return nil
 		}
 	}
-
-	return scanner.Err()
 }
 
 func (l *FileBackend) Read(startingLineNumber, maxLines int, writer io.Writer) (int, error) {
