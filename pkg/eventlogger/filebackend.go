@@ -36,20 +36,26 @@ func (l *FileBackend) Open() error {
 }
 
 func (l *FileBackend) Write(event interface{}) error {
+	_, err := l.write(event)
+	return err
+}
+
+// write appends one event as a JSON line and returns the bytes written.
+func (l *FileBackend) write(event interface{}) (int, error) {
 	jsonBytes, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	jsonBytes = append(jsonBytes, '\n')
 
-	_, err = l.file.Write(jsonBytes)
+	n, err := l.file.Write(jsonBytes)
 	if err != nil {
-		return err
+		return n, err
 	}
 
 	log.Debugf("%s", jsonBytes)
 
-	return nil
+	return n, nil
 }
 
 func (l *FileBackend) Close() error {

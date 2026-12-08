@@ -1,7 +1,9 @@
 package eventlogger
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,34 +11,90 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/semaphoreci/agent/pkg/random"
-	"github.com/semaphoreci/agent/pkg/retry"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
 	MaxLinesPerRequest           = 2000
+	MaxBytesPerRequest           = 1024 * 1024
 	MaxFlushTimeoutInSeconds     = 900
 	DefaultFlushTimeoutInSeconds = 60
+
+	// The end-of-job drain keeps going while the server keeps accepting logs,
+	// but never longer than this.
+	MaxFlushDuration = 15 * time.Minute
+
+	// Batches read ahead of the one being sent. Each is at most MaxBytesPerRequest.
+	batchQueueSize = 2
 )
 
+var errNoMoreSpace = errors.New("no more space available for logs - stopping")
+
+//
+// The HTTP backend writes every event to a local file first, so a job never
+// waits on the log server. Two goroutines then push the file to the server,
+// in order:
+//
+//   - the batcher reads complete events from the file into batches of at most
+//     LinesPerRequest events and MaxBytesPerRequest bytes, and hands them over
+//     on a bounded channel. A full batch goes out right away; a partial one
+//     waits for the usual 1.5-3s interval, so quiet jobs do not send more
+//     requests than before.
+//
+//   - the sender posts one batch at a time and retries it until the server
+//     accepts it, the server says there is no more space (422), or we give up.
+//
+// Memory stays bounded by the batch size and the channel size; the backlog
+// lives in the file.
+//
+
+type logBatch struct {
+	startFrom     int
+	nextStartFrom int
+	nextOffset    int64
+	full          bool
+	body          []byte
+}
+
 type HTTPBackend struct {
-	client      *http.Client
-	fileBackend FileBackend
-	startFrom   int
-	config      HTTPBackendConfig
-	stop        bool
-	flush       bool
-	useArtifact bool
+	client             *http.Client
+	fileBackend        FileBackend
+	config             HTTPBackendConfig
+	maxBytesPerRequest int
+	maxFlushDuration   time.Duration
+
+	// Owned by the sender goroutine.
+	startFrom int
+
+	written      atomic.Int64
+	writtenBytes atomic.Int64
+	pushed       atomic.Int64
+	useArtifact  atomic.Bool
+
+	wake      chan struct{}
+	batches   chan logBatch
+	flushing  chan struct{}
+	flushOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	started   bool
+	done      chan struct{}
+	batcherWG sync.WaitGroup
 }
 
 type HTTPBackendConfig struct {
-	URL                   string
-	UserAgent             string
-	Token                 string
-	LinesPerRequest       int
+	URL             string
+	UserAgent       string
+	Token           string
+	LinesPerRequest int
+
+	// The end-of-job drain gives up when the server
+	// accepts nothing for this many seconds.
 	FlushTimeoutInSeconds int
 	RefreshTokenFn        func() (string, error)
 }
@@ -47,7 +105,7 @@ func NewHTTPBackend(config HTTPBackendConfig) (*HTTPBackend, error) {
 		return nil, err
 	}
 
-	go httpBackend.push()
+	httpBackend.start()
 
 	return httpBackend, nil
 }
@@ -71,16 +129,35 @@ func newHTTPBackend(config HTTPBackendConfig) (*HTTPBackend, error) {
 		return nil, err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	httpBackend := HTTPBackend{
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		fileBackend: *fileBackend,
-		startFrom:   0,
-		config:      config,
+		fileBackend:        *fileBackend,
+		startFrom:          0,
+		config:             config,
+		maxBytesPerRequest: MaxBytesPerRequest,
+		maxFlushDuration:   MaxFlushDuration,
+		wake:               make(chan struct{}, 1),
+		batches:            make(chan logBatch, batchQueueSize),
+		flushing:           make(chan struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
+		done:               make(chan struct{}),
 	}
 
 	return &httpBackend, nil
+}
+
+func (l *HTTPBackend) start() {
+	log.Infof("Logs will be pushed to %s", l.config.URL)
+
+	l.started = true
+	l.batcherWG.Add(1)
+	go l.readBatches()
+	go l.sendBatches()
 }
 
 func (l *HTTPBackend) Open() error {
@@ -88,7 +165,21 @@ func (l *HTTPBackend) Open() error {
 }
 
 func (l *HTTPBackend) Write(event interface{}) error {
-	return l.fileBackend.Write(event)
+	n, err := l.fileBackend.write(event)
+	if err != nil {
+		return err
+	}
+
+	l.writtenBytes.Add(int64(n))
+	l.written.Add(1)
+
+	// Wake the batcher up, without ever blocking the writer.
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+
+	return nil
 }
 
 func (l *HTTPBackend) Read(startFrom, maxLines int, writer io.Writer) (int, error) {
@@ -99,47 +190,189 @@ func (l *HTTPBackend) Iterate(fn func([]byte) error) error {
 	return l.fileBackend.Iterate(fn)
 }
 
-func (l *HTTPBackend) push() {
-	log.Infof("Logs will be pushed to %s", l.config.URL)
+func (l *HTTPBackend) isFlushing() bool {
+	select {
+	case <-l.flushing:
+		return true
+	default:
+		return false
+	}
+}
+
+// readBatches is the batcher goroutine.
+func (l *HTTPBackend) readBatches() {
+	defer l.batcherWG.Done()
+	defer close(l.batches)
+
+	offset := int64(0)
+	line := 0
+	nextSendAt := time.Time{}
 
 	for {
+		// Read the flushing state before the counters: once flushing,
+		// no more events are written, so the counters are final.
+		flushing := l.isFlushing()
+		pendingLines := l.written.Load() - int64(line)
+		pendingBytes := l.writtenBytes.Load() - offset
 
-		/*
-		 * Check if streaming is necessary. There are three cases where it isn't necessary anymore:
-		 *   1. The job has exhausted the amount of log space it has available.
-		 *      The API will reject all subsequent attempts, so we just stop trying.
-		 *   2. The job is finished and all the logs were already pushed.
-		 *   3. The job is finished, not all logs were pushed, but we gave up because it was taking too long.
-		 */
-		if l.stop {
+		if pendingLines == 0 {
+			if flushing {
+				return
+			}
+
+			select {
+			case <-l.wake:
+			case <-l.flushing:
+			case <-l.ctx.Done():
+				return
+			}
+
+			continue
+		}
+
+		full := pendingLines >= int64(l.config.LinesPerRequest) || pendingBytes >= int64(l.maxBytesPerRequest)
+		if !full && !flushing {
+			if wait := time.Until(nextSendAt); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-l.wake:
+				case <-l.flushing:
+				case <-l.ctx.Done():
+					timer.Stop()
+					return
+				}
+
+				timer.Stop()
+				continue
+			}
+		}
+
+		batch, err := l.readBatch(offset, line)
+		if err != nil {
+			log.Errorf("Error reading logs to push: %v", err)
+			if !l.sleep(time.Second) {
+				return
+			}
+
+			continue
+		}
+
+		if batch.nextStartFrom == line {
+			// The event is still being written.
+			if !l.sleep(10 * time.Millisecond) {
+				return
+			}
+
+			continue
+		}
+
+		select {
+		case l.batches <- batch:
+		case <-l.ctx.Done():
+			return
+		}
+
+		offset = batch.nextOffset
+		line = batch.nextStartFrom
+		nextSendAt = time.Now().Add(l.delay())
+	}
+}
+
+// readBatch reads complete events from the file, starting at offset.
+func (l *HTTPBackend) readBatch(offset int64, startFrom int) (logBatch, error) {
+	batch := logBatch{startFrom: startFrom, nextStartFrom: startFrom, nextOffset: offset}
+
+	// #nosec
+	file, err := os.Open(l.fileBackend.path)
+	if err != nil {
+		return batch, err
+	}
+
+	defer file.Close()
+
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return batch, err
+	}
+
+	reader := bufio.NewReaderSize(file, 64*1024)
+	body := bytes.NewBuffer(make([]byte, 0, 64*1024))
+
+	for batch.nextStartFrom-startFrom < l.config.LinesPerRequest {
+		event, err := reader.ReadBytes('\n')
+		if err != nil {
+			if err == io.EOF {
+				// A partial event is still being written; it goes in a later batch.
+				break
+			}
+
+			return batch, err
+		}
+
+		if body.Len() > 0 && body.Len()+len(event) > l.maxBytesPerRequest {
+			batch.full = true
 			break
 		}
 
-		/*
-		 * Wait for the appropriate amount of time
-		 * before trying to send the next batch of logs.
-		 */
-		delay := l.delay()
-		log.Infof("Waiting %v to push next batch of logs...", delay)
-		time.Sleep(delay)
+		body.Write(event)
+		batch.nextStartFrom++
+		batch.nextOffset += int64(len(event))
+	}
 
-		/*
-		 * Send the next batch of logs.
-		 * If an error occurs, it will be retried in the next tick,
-		 * so there is no need to retry requests that failed here.
-		 * The exception is a 401, which is retried once inline after refreshing the token.
-		 */
-		err := l.newRequest()
-		if err != nil {
+	if batch.nextStartFrom-startFrom >= l.config.LinesPerRequest {
+		batch.full = true
+	}
+
+	batch.body = body.Bytes()
+	return batch, nil
+}
+
+// sendBatches is the sender goroutine.
+func (l *HTTPBackend) sendBatches() {
+	defer close(l.done)
+
+	for batch := range l.batches {
+		for {
+			err := l.sendBatch(batch)
+			if err == nil {
+				break
+			}
+
+			if errors.Is(err, errNoMoreSpace) {
+				log.Errorf("Error pushing logs: %v", err)
+				l.cancel()
+				return
+			}
+
+			if l.ctx.Err() != nil {
+				return
+			}
+
+			// Retried until the server accepts it or we give up on close.
 			log.Errorf("Error pushing logs: %v", err)
+			if !l.sleep(l.delay()) {
+				return
+			}
 		}
 	}
 
 	log.Info("Stopped pushing logs.")
 }
 
+func (l *HTTPBackend) sleep(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return true
+	case <-l.ctx.Done():
+		return false
+	}
+}
+
 /*
- * The delay between log requests.
+ * The delay before sending a partial batch, or retrying a failed one.
  * Note that this isn't a rate,
  * but a delay between the end of one request and the start of the next one.
  */
@@ -147,9 +380,9 @@ func (l *HTTPBackend) delay() time.Duration {
 
 	/*
 	 * if we are flushing,
-	 * we use a tighter range of 500ms - 1000ms.
+	 * we use a tighter range of 250ms - 500ms.
 	 */
-	if l.flush {
+	if l.isFlushing() {
 		delay, _ := random.DurationInRange(250, 500)
 		return *delay
 	}
@@ -162,34 +395,11 @@ func (l *HTTPBackend) delay() time.Duration {
 	return *delay
 }
 
-func (l *HTTPBackend) newRequest() error {
-	buffer := bytes.NewBuffer([]byte{})
-	nextStartFrom, err := l.fileBackend.Read(l.startFrom, l.config.LinesPerRequest, buffer)
-	if err != nil {
-		return err
-	}
+func (l *HTTPBackend) sendBatch(batch logBatch) error {
+	log.Infof("Pushing next batch of logs with %d log events (%d bytes)...", batch.nextStartFrom-batch.startFrom, len(batch.body))
 
-	/*
-	 * If no more logs are found, we may be in two scenarios:
-	 *   1. The job is not done, so more logs might be generated. We just skip until there is some new logs.
-	 *   2. The job is done, so no more logs will be generated. We stop pushing altogether.
-	 */
-	if l.startFrom == nextStartFrom {
-		if l.flush {
-			log.Infof("No more logs to flush - stopping")
-			l.stop = true
-			return nil
-		}
-
-		log.Infof("No logs to push - skipping")
-		return nil
-	}
-
-	log.Infof("Pushing next batch of logs with %d log events...", (nextStartFrom - l.startFrom))
-
-	url := fmt.Sprintf("%s?start_from=%d", l.config.URL, l.startFrom)
-	body := buffer.Bytes()
-	response, err := l.post(url, body)
+	url := fmt.Sprintf("%s?start_from=%d", l.config.URL, batch.startFrom)
+	response, err := l.post(url, batch.body)
 	if err != nil {
 		return err
 	}
@@ -204,7 +414,7 @@ func (l *HTTPBackend) newRequest() error {
 
 		l.config.Token = newToken
 		log.Infof("Retrying log push with refreshed token...")
-		response, err = l.post(url, body)
+		response, err = l.post(url, batch.body)
 		if err != nil {
 			return err
 		}
@@ -215,15 +425,15 @@ func (l *HTTPBackend) newRequest() error {
 	// Everything went fine,
 	// just update the index and move on.
 	case http.StatusOK:
-		l.startFrom = nextStartFrom
+		l.startFrom = batch.nextStartFrom
+		l.pushed.Store(int64(batch.nextStartFrom))
 		return nil
 
 	// No more space is available for this job's logs.
 	// The API will keep rejecting the requests if we keep sending them, so just stop.
 	case http.StatusUnprocessableEntity:
-		l.stop = true
-		l.useArtifact = true
-		return errors.New("no more space available for logs - stopping")
+		l.useArtifact.Store(true)
+		return errNoMoreSpace
 
 	// The refreshed token was rejected too.
 	case http.StatusUnauthorized:
@@ -238,7 +448,7 @@ func (l *HTTPBackend) newRequest() error {
 // post sends one batch of logs. The response body is drained and closed
 // before returning, so callers can only inspect the status.
 func (l *HTTPBackend) post(url string, body []byte) (*http.Response, error) {
-	request, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(l.ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -258,38 +468,70 @@ func (l *HTTPBackend) post(url string, body []byte) (*http.Response, error) {
 	return response, nil
 }
 
-func (l *HTTPBackend) CloseWithOptions(options CloseOptions) error {
-	/*
-	 * Try to flush all the remaining logs.
-	 * We wait for them to be flushed for a period of time (60s).
-	 * If they are not yet completely flushed after that period of time, we give up.
-	 */
-	l.flush = true
+// waitForPush waits until every event was pushed. It gives up when the server
+// accepts nothing for FlushTimeoutInSeconds, or after maxFlushDuration overall.
+func (l *HTTPBackend) waitForPush() bool {
+	stallTimeout := time.Duration(l.config.FlushTimeoutInSeconds) * time.Second
+	start := time.Now()
+	lastProgress := start
+	lastPushed := l.pushed.Load()
 
-	log.Printf("Waiting for all logs to be flushed...")
-	err := retry.RetryWithConstantWait(retry.RetryOptions{
-		Task:                 "wait for logs to be flushed",
-		MaxAttempts:          l.config.FlushTimeoutInSeconds,
-		DelayBetweenAttempts: time.Second,
-		HideError:            true,
-		Fn: func() error {
-			if l.stop {
-				return nil
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-l.done:
+			return true
+
+		case <-ticker.C:
+			if pushed := l.pushed.Load(); pushed != lastPushed {
+				lastPushed = pushed
+				lastProgress = time.Now()
 			}
 
-			return fmt.Errorf("not fully flushed")
-		},
-	})
+			if time.Since(lastProgress) > stallTimeout {
+				log.Errorf(
+					"Could not push all logs to %s - giving up: no progress for %v, %d of %d log events pushed",
+					l.config.URL, stallTimeout, lastPushed, l.written.Load(),
+				)
+				return false
+			}
+
+			if time.Since(start) > l.maxFlushDuration {
+				log.Errorf(
+					"Could not push all logs to %s - giving up: still pushing after %v, %d of %d log events pushed",
+					l.config.URL, l.maxFlushDuration, lastPushed, l.written.Load(),
+				)
+				return false
+			}
+		}
+	}
+}
+
+func (l *HTTPBackend) CloseWithOptions(options CloseOptions) error {
+	/*
+	 * Push all the remaining logs. We keep going while the server keeps
+	 * accepting them, and give up if it stops (see waitForPush).
+	 */
+	l.flushOnce.Do(func() { close(l.flushing) })
+
+	if l.started {
+		log.Printf("Waiting for all logs to be flushed...")
+		_ = l.waitForPush()
+
+		// Stop both goroutines before the file goes away.
+		l.cancel()
+		<-l.done
+		l.batcherWG.Wait()
+	}
+
+	l.cancel()
 
 	if options.OnClose != nil {
-		options.OnClose(l.useArtifact)
+		options.OnClose(l.useArtifact.Load())
 	}
 
-	if err != nil {
-		log.Errorf("Could not push all logs to %s - giving up", l.config.URL)
-	}
-
-	l.stop = true
 	return l.fileBackend.Close()
 }
 

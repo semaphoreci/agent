@@ -1,10 +1,10 @@
 package shell
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,6 +54,7 @@ type Process struct {
 	endMark           string
 	commandEndRegex   *regexp.Regexp
 	inputBuffer       []byte
+	readBuffer        []byte
 	outputBuffer      *OutputBuffer
 	SysProcAttr       *syscall.SysProcAttr
 	UseBase64Encoding bool
@@ -346,30 +347,22 @@ func (p *Process) writeCommandToFile(cmdFilePath, command string) error {
 	return file.Close()
 }
 
-// Determines the buffer size used when reading command output from the TTY.
-// Note: the TTY read does not block until this buffer is completely filled,
-// so there's no need to use a small buffer here. 1-4k proved to be a good choice.
-func (p *Process) readBufferSize() int {
-	rand.Seed(time.Now().UnixNano())
-
-	min := 1024
-	max := 4096
-
-	// #nosec
-	return rand.Intn(max-min) + min
-}
+// The buffer size used when reading command output from the TTY.
+// The read does not block until the buffer is full, it returns what is available,
+// so a large buffer only means fewer reads when the command prints a lot.
+const ReadBufferSize = 64 * 1024
 
 func (p *Process) readNonPTY(reader *io.PipeReader, done chan bool) {
 	for {
 		log.Debug("Reading started")
-		buffer := make([]byte, p.readBufferSize())
+		buffer := make([]byte, ReadBufferSize)
 		n, err := reader.Read(buffer)
 		if err != nil && err != io.EOF {
 			log.Errorf("Error while reading. Error: %v", err)
 		}
 
 		p.inputBuffer = append(p.inputBuffer, buffer[0:n]...)
-		log.Debugf("reading data from command. Input buffer: %#v", string(p.inputBuffer))
+		log.Debugf("reading data (%d bytes) from command", n)
 		p.flushInputAll()
 
 		if err == io.EOF {
@@ -387,17 +380,19 @@ func (p *Process) readNonPTY(reader *io.PipeReader, done chan bool) {
 
 // Read state from shell into the inputBuffer
 func (p *Process) read() error {
-	buffer := make([]byte, p.readBufferSize())
+	if p.readBuffer == nil {
+		p.readBuffer = make([]byte, ReadBufferSize)
+	}
 
 	log.Debug("Reading started")
-	n, err := p.Shell.Read(&buffer)
+	n, err := p.Shell.Read(&p.readBuffer)
 	if err != nil {
 		log.Errorf("Error while reading from the tty. Error: '%s'.", err.Error())
 		return err
 	}
 
-	p.inputBuffer = append(p.inputBuffer, buffer[0:n]...)
-	log.Debugf("reading data (%d bytes) from shell. Input buffer: %#v", n, string(p.inputBuffer))
+	p.inputBuffer = append(p.inputBuffer, p.readBuffer[0:n]...)
+	log.Debugf("reading data (%d bytes) from shell", n)
 
 	return nil
 }
@@ -440,7 +435,7 @@ func (p *Process) waitForStartMarker() error {
 }
 
 func (p *Process) endMarkerHeaderIndex() int {
-	return strings.Index(string(p.inputBuffer), "\001")
+	return bytes.IndexByte(p.inputBuffer, '\001')
 }
 
 func (p *Process) scan() error {
