@@ -2,6 +2,7 @@ package eventlogger
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -103,18 +104,27 @@ func (l *FileBackend) Iterate(fn func([]byte) error) error {
 
 	defer fd.Close()
 
-	scanner := bufio.NewScanner(fd)
-	for scanner.Scan() {
-		if len(scanner.Bytes()) == 0 {
-			continue
+	// No bufio.Scanner here: its 64 KB token limit is smaller than a full
+	// cmd_output event (64 KB of output, JSON-escaped, plus the envelope).
+	reader := bufio.NewReader(fd)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return err
 		}
 
-		if err := fn(scanner.Bytes()); err != nil {
-			return fmt.Errorf("error processing event: %v", err)
+		line = bytes.TrimSuffix(line, []byte("\n"))
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) > 0 {
+			if fnErr := fn(line); fnErr != nil {
+				return fmt.Errorf("error processing event: %v", fnErr)
+			}
+		}
+
+		if err == io.EOF {
+			return nil
 		}
 	}
-
-	return scanner.Err()
 }
 
 func (l *FileBackend) Read(startingLineNumber, maxLines int, writer io.Writer) (int, error) {
