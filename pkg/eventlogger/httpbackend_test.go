@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -666,4 +667,187 @@ func generateLogEvents(t testing.TB, outputEventsCount int, backend Backend) {
 	generateLogEventsWithOutputGenerator(t, outputEventsCount, backend, func() string {
 		return "hello"
 	})
+}
+
+func Test__RequestSizer(t *testing.T) {
+	s := newRequestSizer(64, 1024)
+	assert.Equal(t, 1024, s.limit)
+
+	// a success at the max stays at the max
+	s.succeeded(time.Millisecond)
+	assert.Equal(t, 1024, s.limit)
+
+	// failures halve down to the floor, never below it
+	for _, want := range []int{512, 256, 128, 64, 64} {
+		s.failed()
+		assert.Equal(t, want, s.limit)
+	}
+
+	// growing needs growAfterSuccesses accepted requests in a row
+	fast := fastRequest - time.Millisecond
+	for i := 0; i < growAfterSuccesses-1; i++ {
+		s.succeeded(fast)
+		assert.Equal(t, 64, s.limit)
+	}
+
+	// and the last one fast: a slow one keeps the size
+	s.succeeded(fastRequest)
+	assert.Equal(t, 64, s.limit)
+
+	// a failure restarts the count
+	s.failed()
+	for i := 0; i < growAfterSuccesses-1; i++ {
+		s.succeeded(fast)
+	}
+	assert.Equal(t, 64, s.limit)
+
+	// then it doubles every growAfterSuccesses fast successes, up to the max
+	s.succeeded(fast)
+	assert.Equal(t, 128, s.limit)
+	for _, want := range []int{256, 512, 1024, 1024} {
+		for i := 0; i < growAfterSuccesses; i++ {
+			s.succeeded(fast)
+		}
+		assert.Equal(t, want, s.limit)
+	}
+
+	// a max below the floor lowers the floor
+	small := newRequestSizer(64*1024, 1024)
+	small.failed()
+	assert.Equal(t, 1024, small.limit)
+}
+
+func Test__SplitBatchKeepsWholeEventsAndPositions(t *testing.T) {
+	body := []byte("aaaa\nbbbb\ncccccccccc\nd\n")
+	batch := logBatch{startFrom: 10, nextStartFrom: 14, nextOffset: 99, body: body}
+
+	// everything fits: the batch goes as is
+	part, rest := splitBatch(batch, len(body))
+	assert.Equal(t, batch, part)
+	assert.Empty(t, rest.body)
+
+	// cut on event boundaries
+	part, rest = splitBatch(batch, 12)
+	assert.Equal(t, "aaaa\nbbbb\n", string(part.body))
+	assert.Equal(t, 10, part.startFrom)
+	assert.Equal(t, 12, part.nextStartFrom)
+	assert.Equal(t, "cccccccccc\nd\n", string(rest.body))
+	assert.Equal(t, 12, rest.startFrom)
+	assert.Equal(t, 14, rest.nextStartFrom)
+	assert.Equal(t, int64(99), rest.nextOffset)
+
+	// an event larger than the limit still goes out alone
+	part, rest = splitBatch(rest, 4)
+	assert.Equal(t, "cccccccccc\n", string(part.body))
+	assert.Equal(t, 13, part.nextStartFrom)
+	assert.Equal(t, "d\n", string(rest.body))
+	assert.Equal(t, 13, rest.startFrom)
+}
+
+// A server that reads bodies under a deadline fails every request above some
+// size on a slow uplink. The uploader must shrink its requests and get every
+// event through, in order, instead of retrying the same big body forever.
+func Test__RequestsShrinkWhenLargeBodiesFail(t *testing.T) {
+	mockServer := testsupport.NewLoghubMockServer()
+	mockServer.Init()
+	defer mockServer.Close()
+
+	var mu sync.Mutex
+	var accepted, rejected []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if len(body) > 6*1024 {
+			rejected = append(rejected, len(body))
+			mu.Unlock()
+			http.Error(w, "can't read body", http.StatusBadRequest)
+			return
+		}
+
+		accepted = append(accepted, len(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mockServer.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	httpBackend, err := newHTTPBackend(HTTPBackendConfig{
+		URL:                   server.URL,
+		Token:                 "token",
+		RefreshTokenFn:        func() (string, error) { return "", nil },
+		LinesPerRequest:       MaxLinesPerRequest,
+		FlushTimeoutInSeconds: DefaultFlushTimeoutInSeconds,
+		UserAgent:             fmt.Sprintf("SemaphoreAgent/%s", testsupport.AgentVersionExpected),
+	})
+
+	require.NoError(t, err)
+	httpBackend.maxBytesPerRequest = 32 * 1024
+	httpBackend.minBytesPerRequest = 2 * 1024
+	httpBackend.start()
+	require.NoError(t, httpBackend.Open())
+
+	line := strings.Repeat("x", 1000)
+	generateLogEventsWithOutputGenerator(t, 100, httpBackend, func() string { return line })
+	require.NoError(t, httpBackend.Close())
+
+	// every event arrives, in order (the mock server checks start_from)
+	assert.Len(t, mockServer.GetLogs(), 104)
+	assert.Equal(t, int64(104), httpBackend.pushed.Load())
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.NotEmpty(t, rejected)
+	assert.LessOrEqual(t, len(rejected), 10)
+	for _, size := range accepted {
+		assert.LessOrEqual(t, size, 6*1024)
+	}
+}
+
+// The other direction: when the server accepts everything, requests stay at
+// the full size and nothing is split further.
+func Test__RequestsStayFullSizeWhenTheServerAcceptsThem(t *testing.T) {
+	mockServer := testsupport.NewLoghubMockServer()
+	mockServer.Init()
+	defer mockServer.Close()
+
+	var mu sync.Mutex
+	var sizes []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		sizes = append(sizes, len(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mockServer.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	httpBackend, err := newHTTPBackend(HTTPBackendConfig{
+		URL:                   server.URL,
+		Token:                 "token",
+		RefreshTokenFn:        func() (string, error) { return "", nil },
+		LinesPerRequest:       MaxLinesPerRequest,
+		FlushTimeoutInSeconds: DefaultFlushTimeoutInSeconds,
+		UserAgent:             fmt.Sprintf("SemaphoreAgent/%s", testsupport.AgentVersionExpected),
+	})
+
+	require.NoError(t, err)
+	httpBackend.maxBytesPerRequest = 32 * 1024
+	httpBackend.minBytesPerRequest = 2 * 1024
+	httpBackend.start()
+	require.NoError(t, httpBackend.Open())
+
+	line := strings.Repeat("x", 1000)
+	generateLogEventsWithOutputGenerator(t, 100, httpBackend, func() string { return line })
+	require.NoError(t, httpBackend.Close())
+
+	assert.Len(t, mockServer.GetLogs(), 104)
+
+	mu.Lock()
+	defer mu.Unlock()
+	// ~108 KB in 32 KB requests: the size was never lowered,
+	// so 4-5 requests (the first event may go alone)
+	assert.Equal(t, 32*1024, httpBackend.sizer.limit)
+	assert.LessOrEqual(t, len(sizes), 5)
+	assert.Greater(t, slices.Max(sizes), 28*1024)
 }

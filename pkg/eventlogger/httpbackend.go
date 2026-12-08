@@ -31,6 +31,15 @@ const (
 
 	// Batches read ahead of the one being sent. Each is at most MaxBytesPerRequest.
 	batchQueueSize = 2
+
+	// After a failed push, the next request carries half as many bytes, down to
+	// this floor (a single larger event still goes out alone). A slow uplink can
+	// then still get its logs through a server that reads request bodies under a
+	// deadline (loghub2 reads for at most 5s). The size doubles again after
+	// growAfterSuccesses accepted requests in a row, the last one under fastRequest.
+	MinBytesPerRequest = 64 * 1024
+	fastRequest        = time.Second
+	growAfterSuccesses = 8
 )
 
 var errNoMoreSpace = errors.New("no more space available for logs - stopping")
@@ -48,6 +57,9 @@ var errNoMoreSpace = errors.New("no more space available for logs - stopping")
 //
 //   - the sender posts one batch at a time and retries it until the server
 //     accepts it, the server says there is no more space (422), or we give up.
+//     After a failure it sends the batch in smaller requests (see requestSizer),
+//     so a slow uplink still gets through a server that reads bodies under a
+//     deadline.
 //
 // Memory stays bounded by the batch size and the channel size; the backlog
 // lives in the file.
@@ -66,10 +78,12 @@ type HTTPBackend struct {
 	fileBackend        FileBackend
 	config             HTTPBackendConfig
 	maxBytesPerRequest int
+	minBytesPerRequest int
 	maxFlushDuration   time.Duration
 
 	// Owned by the sender goroutine.
 	startFrom int
+	sizer     *requestSizer
 
 	written      atomic.Int64
 	writtenBytes atomic.Int64
@@ -139,6 +153,7 @@ func newHTTPBackend(config HTTPBackendConfig) (*HTTPBackend, error) {
 		startFrom:          0,
 		config:             config,
 		maxBytesPerRequest: MaxBytesPerRequest,
+		minBytesPerRequest: MinBytesPerRequest,
 		maxFlushDuration:   MaxFlushDuration,
 		wake:               make(chan struct{}, 1),
 		batches:            make(chan logBatch, batchQueueSize),
@@ -331,11 +346,23 @@ func (l *HTTPBackend) readBatch(offset int64, startFrom int) (logBatch, error) {
 func (l *HTTPBackend) sendBatches() {
 	defer close(l.done)
 
+	l.sizer = newRequestSizer(l.minBytesPerRequest, l.maxBytesPerRequest)
+	sizer := l.sizer
+
 	for batch := range l.batches {
 		for {
-			err := l.sendBatch(batch)
+			part, rest := splitBatch(batch, sizer.limit)
+
+			startedAt := time.Now()
+			err := l.sendBatch(part)
 			if err == nil {
-				break
+				sizer.succeeded(time.Since(startedAt))
+				if len(rest.body) == 0 {
+					break
+				}
+
+				batch = rest
+				continue
 			}
 
 			if errors.Is(err, errNoMoreSpace) {
@@ -348,8 +375,9 @@ func (l *HTTPBackend) sendBatches() {
 				return
 			}
 
-			// Retried until the server accepts it or we give up on close.
-			log.Errorf("Error pushing logs: %v", err)
+			// Retried, smaller, until the server accepts it or we give up on close.
+			sizer.failed()
+			log.Errorf("Error pushing logs: %v - next request up to %d bytes", err, sizer.limit)
 			if !l.sleep(l.delay()) {
 				return
 			}
@@ -357,6 +385,89 @@ func (l *HTTPBackend) sendBatches() {
 	}
 
 	log.Info("Stopped pushing logs.")
+}
+
+// splitBatch returns the leading events of batch that fit in limit bytes
+// (always at least one event) and the rest of the batch.
+func splitBatch(batch logBatch, limit int) (logBatch, logBatch) {
+	if len(batch.body) <= limit {
+		return batch, logBatch{startFrom: batch.nextStartFrom, nextStartFrom: batch.nextStartFrom, nextOffset: batch.nextOffset}
+	}
+
+	cut := 0
+	events := 0
+	for cut < len(batch.body) {
+		end := bytes.IndexByte(batch.body[cut:], '\n')
+		if end < 0 {
+			end = len(batch.body)
+		} else {
+			end += cut + 1
+		}
+
+		if events > 0 && end > limit {
+			break
+		}
+
+		cut = end
+		events++
+	}
+
+	part := logBatch{
+		startFrom:     batch.startFrom,
+		nextStartFrom: batch.startFrom + events,
+		full:          batch.full,
+		body:          batch.body[:cut],
+	}
+
+	rest := logBatch{
+		startFrom:     part.nextStartFrom,
+		nextStartFrom: batch.nextStartFrom,
+		nextOffset:    batch.nextOffset,
+		full:          batch.full,
+		body:          batch.body[cut:],
+	}
+
+	return part, rest
+}
+
+// requestSizer picks the byte size of the next push request:
+// halved after a failure, doubled after growAfterSuccesses accepted requests
+// in a row of which the last took under fastRequest, within
+// [min, max] (min is lowered to max if larger). Owned by the sender goroutine.
+type requestSizer struct {
+	limit  int
+	min    int
+	max    int
+	streak int
+}
+
+func newRequestSizer(min, max int) *requestSizer {
+	if max < min {
+		min = max
+	}
+
+	return &requestSizer{limit: max, min: min, max: max}
+}
+
+func (s *requestSizer) failed() {
+	s.streak = 0
+	s.limit /= 2
+	if s.limit < s.min {
+		s.limit = s.min
+	}
+}
+
+func (s *requestSizer) succeeded(took time.Duration) {
+	s.streak++
+	if s.streak < growAfterSuccesses || took >= fastRequest || s.limit >= s.max {
+		return
+	}
+
+	s.streak = 0
+	s.limit *= 2
+	if s.limit > s.max {
+		s.limit = s.max
+	}
 }
 
 func (l *HTTPBackend) sleep(d time.Duration) bool {
