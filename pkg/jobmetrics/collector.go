@@ -5,9 +5,9 @@
 // Authentication: the job's callback token is exchanged at
 // POST <url>/api/v1/token/<job_id> for a short-lived ingest token scoped to
 // the job, which authenticates POST <url>/api/v1/ingest/<job_id>: one request
-// about every second carrying the pending metrics and the pending log events
-// (see LogPusher), as a gzip body (Content-Encoding: gzip). A 401 on push
-// triggers a new exchange.
+// every 2 seconds carrying the pending metrics and the pending log events (see
+// LogPusher), as a protobuf IngestRequest (ingest.proto, wire.go), gzipped
+// when it is GzipMinBytes or larger. A 401 on push triggers a new exchange.
 //
 // The collector never blocks or fails the job: every error is logged and
 // the data is buffered (bounded) or dropped.
@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"runtime"
 	"strings"
@@ -34,12 +35,11 @@ import (
 
 // Wire format limits (must match the server).
 const (
-	SchemaVersion      = 1
 	MaxSamplesPerBatch = 60
 	MaxEventsPerBatch  = 100
 	MaxTextRunes       = 200
 	MaxCommandIndex    = 10000
-	MaxBatchBytes      = 64 * 1024
+	MaxBatchBytes      = 64 * 1024 // encoded metrics section
 	maxBytesDelta      = 64 << 30
 	maxOpsDelta        = 100_000_000
 	maxPktsDelta       = 1_000_000_000
@@ -49,8 +49,10 @@ const (
 // Defaults.
 const (
 	DefaultSampleInterval = 2 * time.Second
-	// Metrics and logs go out together about once per second.
-	DefaultFlushInterval = time.Second
+	// Metrics and logs go out together every 2 s, one sample per push in
+	// steady state. Nothing is flushed early: a burst of log output waits
+	// for the next push (or for Stop).
+	DefaultFlushInterval = 2 * time.Second
 	// About 30 minutes of samples when the endpoint is unreachable.
 	DefaultMaxBuffered = 900
 	// Connection tracking is read on every this many samples (the table
@@ -77,6 +79,7 @@ type Options struct {
 }
 
 // Sample is one reading. Counters are deltas since the previous sample.
+// CPU and Steal are percentages rounded to hundredths, as they are sent.
 type Sample struct {
 	T     int64   `json:"t"`
 	CI    int64   `json:"ci"`
@@ -111,14 +114,6 @@ type Event struct {
 type Meta struct {
 	NCPU     int64 `json:"ncpu"`
 	MemTotal int64 `json:"mem_total"`
-}
-
-type batch struct {
-	V       int      `json:"v"`
-	Agent   string   `json:"agent"`
-	Meta    *Meta    `json:"meta,omitempty"`
-	Samples []Sample `json:"samples"`
-	Events  []Event  `json:"events"`
 }
 
 // Collector samples and pushes. Safe for concurrent use.
@@ -382,8 +377,8 @@ func (c *Collector) sample() {
 	}
 	if total := delta(cur.CPUTotal, prev.CPUTotal); total > 0 {
 		busy := total - min(delta(cur.CPUIdle, prev.CPUIdle), total)
-		s.CPU = clampPct(float64(busy) * 100 / float64(total))
-		s.Steal = clampPct(float64(delta(cur.CPUSteal, prev.CPUSteal)) * 100 / float64(total))
+		s.CPU = pct(float64(busy) * 100 / float64(total))
+		s.Steal = pct(float64(delta(cur.CPUSteal, prev.CPUSteal)) * 100 / float64(total))
 	}
 	s.Mem = min(max(s.Mem, 0), c.meta.MemTotal)
 	c.lastSampleT = now
@@ -495,12 +490,7 @@ func (c *Collector) encode(meta *Meta) ([]byte, int, int) {
 	ns := min(len(c.samples), MaxSamplesPerBatch)
 	ne := min(len(c.events), MaxEventsPerBatch)
 	for {
-		b := batch{V: SchemaVersion, Agent: c.opts.AgentVersion, Meta: meta,
-			Samples: append([]Sample{}, c.samples[:ns]...), Events: append([]Event{}, c.events[:ne]...)}
-		body, err := json.Marshal(&b)
-		if err != nil {
-			return nil, ns, ne
-		}
+		body := encodeMetrics(meta, c.samples[:ns], c.events[:ne])
 		if len(body) <= MaxBatchBytes || ns+ne <= 1 {
 			return body, ns, ne
 		}
@@ -525,22 +515,15 @@ type ingestAnswer struct {
 // send posts one combined request with the sections that are not nil.
 // Returns the metrics outcome, the logs outcome and the server's next log seq.
 func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, result, int64) {
-	env := map[string]json.RawMessage{}
-	if mbody != nil {
-		env["metrics"] = mbody
-	}
-	if lbody != nil {
-		env["logs"] = lbody
-	}
-	raw, err := json.Marshal(env)
-	if err != nil {
-		return resultDrop, resultStop, 0
-	}
-	// Batch limits apply to the JSON; the request carries it gzipped. Every
-	// attempt reads the same bytes from a new reader.
-	body, err := gzipBody(raw)
-	if err != nil {
-		return resultRetry, resultRetry, 0
+	// Batch limits apply to the encoded sections. The body is built once,
+	// so every attempt sends the same bytes.
+	body := encodeRequest(c.opts.AgentVersion, mbody, lbody)
+	gzipped := len(body) >= GzipMinBytes
+	if gzipped {
+		var err error
+		if body, err = gzipBody(body); err != nil {
+			return resultRetry, resultRetry, 0
+		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		token, err := c.ingestToken(ctx, attempt > 0)
@@ -552,7 +535,7 @@ func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, resu
 			return resultRetry, resultRetry, 0
 		}
 		var ans ingestAnswer
-		code, err := c.post(ctx, c.opts.URL+"/api/v1/ingest/"+c.opts.JobID, token, body, true, &ans)
+		code, err := c.post(ctx, c.opts.URL+"/api/v1/ingest/"+c.opts.JobID, token, body, gzipped, &ans)
 		if err != nil {
 			log.Debugf("Job metrics: push: %v", err)
 			return resultRetry, resultRetry, 0
@@ -687,7 +670,7 @@ func (c *Collector) exchange(ctx context.Context) (string, error) {
 	}
 }
 
-// gzipWriters keeps compressors between pushes (one push about every second).
+// gzipWriters keeps compressors between pushes (one push every 2 seconds).
 var gzipWriters = sync.Pool{New: func() interface{} {
 	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 	return w
@@ -719,7 +702,7 @@ func (c *Collector) post(ctx context.Context, url, token string, body []byte, gz
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", ContentType)
 	}
 	if gzipped {
 		req.Header.Set("Content-Encoding", "gzip")
@@ -770,14 +753,16 @@ func delta(cur, prev uint64) uint64 {
 	return cur - prev
 }
 
-func clampPct(v float64) float64 {
-	if v < 0 {
+// pct clamps a percentage to 0-100 and rounds it to the hundredths it is
+// sent with.
+func pct(v float64) float64 {
+	if !(v > 0) {
 		return 0
 	}
 	if v > 100 {
 		return 100
 	}
-	return v
+	return math.Round(v*100) / 100
 }
 
 // truncate makes a command text the server accepts: valid UTF-8 without

@@ -53,34 +53,24 @@ func (f *fakeLogs) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		var env struct {
-			Metrics json.RawMessage `json:"metrics"`
-			Logs    *struct {
-				V      int               `json:"v"`
-				Seq    int64             `json:"seq"`
-				Events []json.RawMessage `json:"events"`
-			} `json:"logs"`
-		}
-		raw, _, ok := ingestJSON(r)
+		in, _, ok := ingestBody(r)
 		if !ok {
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
-		if err := json.Unmarshal(raw, &env); err != nil {
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			return
+		if in.Metrics != nil {
+			f.metricsSeen += len(in.Metrics.Raw)
 		}
-		f.metricsSeen += len(env.Metrics)
-		b := env.Logs
+		b := in.Logs
 		if b == nil {
 			_, _ = fmt.Fprint(w, `{"metrics":{"status":204}}`)
 			return
 		}
 		m := ""
-		if len(env.Metrics) > 0 {
+		if in.Metrics != nil {
 			m = `"metrics":{"status":204},`
 		}
-		if b.V != 1 || len(b.Events) == 0 {
+		if len(b.Events) == 0 || len(b.Events) > MaxLogEventsPerPush || len(b.Raw) > MaxLogBatchBytes {
 			_, _ = fmt.Fprintf(w, `{%s"logs":{"status":422}}`, m)
 			return
 		}
@@ -326,8 +316,8 @@ func Test__StoppedLogsKeepMetricsGoing(t *testing.T) {
 	assert.Empty(t, srv.stored, "no more logs after the cap")
 }
 
-func Test__DefaultCadenceIsOneSecond(t *testing.T) {
-	assert.Equal(t, time.Second, DefaultFlushInterval)
+func Test__DefaultCadenceIsOnePushPerSample(t *testing.T) {
+	assert.Equal(t, 2*time.Second, DefaultFlushInterval)
 	assert.Equal(t, 2*time.Second, DefaultSampleInterval)
 }
 
@@ -406,14 +396,12 @@ func Test__RefusedRequestStopsLogsButKeepsMetrics(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"token":"t","expires_at":0}`)
 				return
 			}
-			var env map[string]json.RawMessage
-			raw, _, ok := ingestJSON(r)
+			in, _, ok := ingestBody(r)
 			if !ok {
 				w.WriteHeader(http.StatusUnsupportedMediaType)
 				return
 			}
-			_ = json.Unmarshal(raw, &env)
-			if _, ok := env["logs"]; ok {
+			if in.Logs != nil {
 				w.WriteHeader(code)
 				return
 			}

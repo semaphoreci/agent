@@ -14,9 +14,8 @@ import (
 
 // Log push limits (must match the server).
 const (
-	LogSchemaVersion    = 1
 	MaxLogEventsPerPush = 1000
-	MaxLogBatchBytes    = 1 << 20
+	MaxLogBatchBytes    = 1 << 20 // encoded logs section
 	// Text field limits, equal to the metrics endpoint's own limits.
 	// Longer fields are cut here, on a rune boundary, ending in
 	// LogTruncatedMarker, so every event is accepted and the seq numbering
@@ -160,13 +159,6 @@ func (p *LogPusher) Stop(timeout time.Duration) {
 	})
 }
 
-type logBatch struct {
-	V      int               `json:"v"`
-	Agent  string            `json:"agent"`
-	Seq    int64             `json:"seq"`
-	Events []json.RawMessage `json:"events"`
-}
-
 // section encodes the pending events as a log section, nil when there is
 // nothing to send.
 func (p *LogPusher) section() []byte {
@@ -178,20 +170,16 @@ func (p *LogPusher) section() []byte {
 	if p.stopped || len(p.events) == 0 {
 		return nil
 	}
-	b := logBatch{V: LogSchemaVersion, Agent: p.c.opts.AgentVersion, Seq: p.base}
-	size := 128
+	// seq: tag and at most 10 bytes of varint.
+	size, n := 11, 0
 	for _, e := range p.events {
-		if len(b.Events) == MaxLogEventsPerPush || (len(b.Events) > 0 && size+len(e)+1 > MaxLogBatchBytes) {
+		if n == MaxLogEventsPerPush || (n > 0 && size+len(e)+logEventCost > MaxLogBatchBytes) {
 			break
 		}
-		b.Events = append(b.Events, e)
-		size += len(e) + 1
+		size += len(e) + logEventCost
+		n++
 	}
-	body, err := json.Marshal(&b)
-	if err != nil {
-		return nil
-	}
-	return body
+	return encodeLogs(p.base, p.events[:n])
 }
 
 // apply books the outcome of a log section.
