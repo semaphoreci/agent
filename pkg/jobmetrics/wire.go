@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -227,6 +228,9 @@ func DecodeIngest(contentEncoding string, body []byte) (*Ingest, error) {
 	err := walk(body, func(num protowire.Number, v uint64, data []byte) error {
 		switch num {
 		case reqAgent:
+			if !utf8.Valid(data) {
+				return errMalformed
+			}
 			in.Agent = string(data)
 		case reqMetrics:
 			m, err := decodeMetrics(data)
@@ -261,7 +265,7 @@ func s64(v uint64) int64 {
 func walk(b []byte, fn func(num protowire.Number, v uint64, data []byte) error) error {
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
+		if n < 0 || !num.IsValid() {
 			return errMalformed
 		}
 		b = b[n:]
@@ -346,6 +350,9 @@ func decodeEvent(b []byte) (Event, error) {
 		case evCI:
 			e.CI = set(s64(v))
 		case evText:
+			if !utf8.Valid(data) {
+				return errMalformed
+			}
 			s := string(data)
 			e.Text = &s
 		case evExit:
