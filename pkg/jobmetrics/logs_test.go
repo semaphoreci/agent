@@ -397,7 +397,8 @@ func Test__LogLimitsMatchTheServer(t *testing.T) {
 // An edge filter in front of the endpoint refuses requests whose log section
 // it does not like (403). Metrics must keep flowing without the logs.
 func Test__RefusedRequestStopsLogsButKeepsMetrics(t *testing.T) {
-	for _, code := range []int{http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+	for _, code := range []int{http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity,
+		http.StatusBadRequest, http.StatusUnsupportedMediaType} {
 		var mu sync.Mutex
 		metricsOnly := 0
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
