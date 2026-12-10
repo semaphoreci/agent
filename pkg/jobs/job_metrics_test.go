@@ -192,6 +192,18 @@ func Test__JobMetricsAreFlushedAfterTheFinishedCallbackBeforeTeardownFinished(t 
 	assert.Contains(t, results[0], `"result": "passed"`)
 }
 
+func Test__JobLogIsNotStreamedWithMetrics(t *testing.T) {
+	srv := newMetricsTestServer(t, http.StatusNoContent)
+	runJobWithMetrics(t, srv, srv.server.URL, []api.Command{
+		{Directive: testsupport.Output("hello")},
+	})
+	_, events, _ := srv.snapshot()
+	require.NotEmpty(t, events, "metrics were pushed")
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	assert.Empty(t, srv.logs, "no log section is sent")
+}
+
 func Test__JobMetricsDoNotChangeAFailedJob(t *testing.T) {
 	srv := newMetricsTestServer(t, http.StatusNoContent)
 	runJobWithMetrics(t, srv, srv.server.URL, []api.Command{
