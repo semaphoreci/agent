@@ -768,7 +768,8 @@ func pct(v float64) float64 {
 // truncate makes a command text the server accepts: valid UTF-8 without
 // control characters (C0 including NUL, newlines and tabs, DEL, C1) or
 // bidirectional formatting characters, each replaced by a space, and at
-// most n characters.
+// most n characters. Valid UTF-8 matters: the server refuses a request whose
+// protobuf string fields (the agent version, command text) are not UTF-8.
 func truncate(s string, n int) string {
 	s = strings.ToValidUTF8(s, "")
 	s = strings.Map(func(r rune) rune {
