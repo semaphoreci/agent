@@ -1,6 +1,8 @@
 package jobmetrics
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,9 +38,28 @@ type fakeIngest struct {
 
 	lastT      int64    // newest stored sample, for the server's stale rule (409)
 	bodies     [][]byte // every push body, in order
+	wire       [][]byte // every push as sent (gzip), in order
 	expiresAt  func() int64
 	loseAnswer func(n int) bool // store push n, then drop the connection
 	delay      time.Duration    // before answering a push
+}
+
+// ingestJSON reads a push the way the server does: gzip only. Returns the
+// JSON, the bytes as sent and ok=false when the body is not a gzip body.
+func ingestJSON(r *http.Request) ([]byte, []byte, bool) {
+	wire, err := io.ReadAll(r.Body)
+	if err != nil || r.Header.Get("Content-Encoding") != "gzip" {
+		return nil, wire, false
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(wire))
+	if err != nil {
+		return nil, wire, false
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		return nil, wire, false
+	}
+	return raw, wire, true
 }
 
 func newFakeIngest(t *testing.T) *fakeIngest {
@@ -79,7 +100,12 @@ func (f *fakeIngest) handle(w http.ResponseWriter, r *http.Request) {
 			f.mu.Lock()
 		}
 		f.pushes++
-		raw, _ := io.ReadAll(r.Body)
+		raw, wire, ok := ingestJSON(r)
+		if !ok {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		f.wire = append(f.wire, wire)
 		var env map[string]json.RawMessage
 		if json.Unmarshal(raw, &env) != nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)
@@ -371,6 +397,8 @@ func Test__IngestAnswers(t *testing.T) {
 		{"too large stops", http.StatusRequestEntityTooLarge, true, true, false},
 		{"rate limited retries", http.StatusTooManyRequests, false, false, true},
 		{"server error retries", http.StatusBadGateway, false, false, true},
+		{"unsupported encoding retries", http.StatusUnsupportedMediaType, false, false, true},
+		{"bad request retries", http.StatusBadRequest, false, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -763,4 +791,115 @@ func BenchmarkReadConntrack(b *testing.B) {
 		var c Counters
 		fs.readConntrack(&c)
 	}
+}
+
+func Test__PushIsGzipJSON(t *testing.T) {
+	var got struct {
+		encoding, contentType string
+		wire, raw             []byte
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/token/"+testJobID {
+			assert.Empty(t, r.Header.Get("Content-Encoding"), "the token call has no body to compress")
+			_, _ = fmt.Fprint(w, `{"token":"t","expires_at":0}`)
+			return
+		}
+		raw, wire, ok := ingestJSON(r)
+		require.True(t, ok)
+		got.encoding, got.contentType, got.wire, got.raw = r.Header.Get("Content-Encoding"), r.Header.Get("Content-Type"), wire, raw
+		_, _ = fmt.Fprint(w, `{"metrics":{"status":204}}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestCollector(t, srv.URL, newFakeFS(t), nil)
+	for i := 0; i < 20; i++ {
+		c.sample()
+	}
+	c.mu.Lock()
+	want, _, _ := c.encode(&Meta{})
+	c.mu.Unlock()
+	require.True(t, c.push(t.Context()))
+
+	assert.Equal(t, "gzip", got.encoding)
+	assert.Equal(t, "application/json", got.contentType)
+	assert.Equal(t, []byte{0x1f, 0x8b}, got.wire[:2], "gzip magic")
+	assert.Less(t, len(got.wire), len(got.raw), "compressed")
+	var env map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(got.raw, &env))
+	var sent, local batch
+	require.NoError(t, json.Unmarshal(env["metrics"], &sent))
+	require.NoError(t, json.Unmarshal(want, &local))
+	assert.Equal(t, local.Samples, sent.Samples, "decodes to the batch the collector built")
+}
+
+func Test__RetriesResendTheSameValidBody(t *testing.T) {
+	t.Run("401 then exchange again inside one push", func(t *testing.T) {
+		srv := newFakeIngest(t)
+		srv.ingest = func(n int, _ string) int {
+			if n == 1 {
+				return http.StatusUnauthorized
+			}
+			return http.StatusNoContent
+		}
+		c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+		c.sample()
+		c.sample()
+		c.sample()
+		require.True(t, c.push(t.Context()))
+		require.Len(t, srv.wire, 2)
+		assert.Equal(t, srv.wire[0], srv.wire[1], "the second attempt sends the full body again")
+		assert.Equal(t, srv.bodies[0], srv.bodies[1])
+		require.Len(t, srv.batches, 1)
+		assert.Len(t, srv.batches[0].Samples, 2)
+	})
+	t.Run("server error, then the next push", func(t *testing.T) {
+		srv := newFakeIngest(t)
+		srv.ingest = func(n int, _ string) int {
+			if n == 1 {
+				return http.StatusBadGateway
+			}
+			return http.StatusNoContent
+		}
+		c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+		c.sample()
+		c.sample()
+		c.sample()
+		require.False(t, c.push(t.Context()))
+		require.True(t, c.push(t.Context()))
+		require.Len(t, srv.bodies, 2)
+		assert.Equal(t, srv.bodies[0], srv.bodies[1], "same batch, decoded fine both times")
+		require.Len(t, srv.batches, 1)
+		assert.Len(t, srv.batches[0].Samples, 2)
+	})
+}
+
+func Test__GzipBodyRoundTripsAndIsSafeConcurrently(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				in := []byte(strings.Repeat(fmt.Sprintf(`{"i":%d,"j":%d}`, i, j), 100+i*j))
+				out, err := gzipBody(in)
+				if !assert.NoError(t, err) {
+					return
+				}
+				zr, err := gzip.NewReader(bytes.NewReader(out))
+				if !assert.NoError(t, err) {
+					return
+				}
+				back, err := io.ReadAll(zr)
+				assert.NoError(t, err)
+				assert.Equal(t, in, back)
+			}
+		}(i)
+	}
+	wg.Wait()
+	empty, err := gzipBody(nil)
+	require.NoError(t, err)
+	zr, err := gzip.NewReader(bytes.NewReader(empty))
+	require.NoError(t, err)
+	back, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	assert.Empty(t, back)
 }
