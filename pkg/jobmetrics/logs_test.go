@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/semaphoreci/agent/pkg/eventlogger"
+	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -233,12 +234,20 @@ func Test__BuffersAreBoundedAndBatchesRespectLimits(t *testing.T) {
 	assert.GreaterOrEqual(t, srv.pushes, 2, "split at the event count limit")
 	srv.mu.Unlock()
 
+	hook := &warnHook{}
+	log.AddHook(hook)
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
 	q := newTestPusher(t, srv.server.URL)
 	q.max = 1000
+	defer func() { overflowWarnings = nil }()
+	hook.into = &overflowWarnings
 	for i := 0; i < 100; i++ {
 		q.LogEvent(&eventlogger.CommandOutputEvent{Event: "cmd_output", Timestamp: i, Output: "0123456789"})
 	}
 	q.mu.Lock()
+	require.NotEmpty(t, overflowWarnings)
+	assert.Len(t, overflowWarnings, 1, "logged once per job")
+	assert.Contains(t, overflowWarnings[0], "push buffer full (")
 	assert.True(t, q.stopped, "past the buffer cap streaming stops")
 	assert.Empty(t, q.events)
 	q.mu.Unlock()
@@ -442,4 +451,18 @@ func Test__GoneStopsEverything(t *testing.T) {
 	c.mu.Lock()
 	assert.True(t, c.stopped)
 	c.mu.Unlock()
+}
+
+var overflowWarnings []string
+
+// warnHook collects warning messages.
+type warnHook struct{ into *[]string }
+
+func (h *warnHook) Levels() []log.Level { return []log.Level{log.WarnLevel} }
+
+func (h *warnHook) Fire(e *log.Entry) error {
+	if h.into != nil && strings.Contains(e.Message, "push buffer full") {
+		*h.into = append(*h.into, e.Message)
+	}
+	return nil
 }

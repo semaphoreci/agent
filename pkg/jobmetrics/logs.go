@@ -28,7 +28,10 @@ const (
 	// output's JSON up to 6x its bytes (control characters as \u00XX).
 	maxLogEventBytes = MaxLogBatchBytes - 1024
 	// Bounded memory: past this the pusher stops streaming. The local log
-	// file stays complete and is archived as before.
+	// file stays complete and is archived as before. With a push every 2 s
+	// and nothing flushed early, this absorbs output bursts up to about
+	// 4 MiB/s for one interval; sustained output is drained by full
+	// requests until the endpoint's rate limit. An overflow is logged once.
 	DefaultMaxLogBuffered = 8 << 20
 )
 
@@ -79,7 +82,8 @@ func (p *LogPusher) LogEvent(event interface{}) {
 		return
 	}
 	if p.bytes+len(line) > p.max {
-		log.Warn("Job logs: push buffer full, streaming stops (the local log is complete)")
+		log.Warnf("Job logs: push buffer full (%d bytes, %d events pending, %d events written), streaming stops (the local log is complete)",
+			p.bytes, len(p.events), p.next)
 		p.stopped = true
 		p.events, p.bytes = nil, 0
 		return
