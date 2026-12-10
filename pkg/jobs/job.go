@@ -176,7 +176,6 @@ func NewJobWithOptions(options *JobOptions) (*Job, error) {
 	})
 	if job.metrics != nil {
 		job.Logger.Observer = job.metrics
-		job.Logger.Tee = job.metrics.Logs()
 	}
 
 	return job, nil
@@ -700,16 +699,11 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 	defer func() { <-metricsFlushed }()
 
 	if err != nil {
-		job.metrics.Logs().Stop(0)
 		log.Errorf("Could not send finished callback: %v", err)
 		return err
 	}
 
 	job.Logger.LogJobFinished(result)
-	// The streamed log gets its job_finished and goes out alongside the
-	// wait for the archivator, bounded like the metrics flush.
-	logsFlushed := job.flushLogs()
-	defer func() { <-logsFlushed }()
 	log.Debug("Waiting for archivator")
 
 	archivalStatus := job.waitForLogArchival(
@@ -737,7 +731,6 @@ func (job *Job) teardownWithCallbacks(result string, callbackRetryAttempts int) 
 	}
 
 	<-metricsFlushed
-	<-logsFlushed
 	err = job.SendTeardownFinishedCallback(callbackRetryAttempts)
 	if err != nil {
 		log.Errorf("Could not send teardown finished callback: %v", err)
@@ -759,16 +752,6 @@ func (job *Job) flushMetrics() <-chan struct{} {
 	return done
 }
 
-// flushLogs stops the log pusher in the background, pushing what is left.
-func (job *Job) flushLogs() <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		job.metrics.Logs().Stop(jobMetricsFlushTimeout)
-	}()
-	return done
-}
-
 /*
  * For self-hosted jobs, we don't use callbacks.
  * The only thing we need to do is log the job_finished event and close the logger.
@@ -776,7 +759,6 @@ func (job *Job) flushLogs() <-chan struct{} {
 func (job *Job) teardownWithNoCallbacks(result string) error {
 	<-job.flushMetrics()
 	job.Logger.LogJobFinished(result)
-	<-job.flushLogs()
 
 	// The job already finished, but executor is still open.
 	// We use the open executor to upload the job logs as an artifact,
