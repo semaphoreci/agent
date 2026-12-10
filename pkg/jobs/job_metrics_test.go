@@ -1,7 +1,6 @@
 package jobs
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,25 +53,13 @@ func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 			m.calls = append(m.calls, "exchange")
 			_, _ = io.WriteString(w, `{"token":"ingest","expires_at":0}`)
 		case r.URL.Path == "/api/v1/ingest/job-1":
-			var env struct {
-				Metrics *struct {
-					Events []struct {
-						Type string `json:"type"`
-						Text string `json:"text"`
-					} `json:"events"`
-				} `json:"metrics"`
-				Logs *struct {
-					Seq    int64             `json:"seq"`
-					Events []json.RawMessage `json:"events"`
-				} `json:"logs"`
-			}
-			// Like the server: gzip bodies only.
-			zr, err := gzip.NewReader(r.Body)
-			if r.Header.Get("Content-Encoding") != "gzip" || err != nil {
+			// Like the server: protobuf, gzip or not.
+			body, _ := io.ReadAll(r.Body)
+			env, err := jobmetrics.DecodeIngest(r.Header.Get("Content-Encoding"), body)
+			if r.Header.Get("Content-Type") != jobmetrics.ContentType || err != nil {
 				w.WriteHeader(http.StatusUnsupportedMediaType)
 				return
 			}
-			_ = json.NewDecoder(zr).Decode(&env)
 			if m.ingest != http.StatusNoContent && env.Metrics != nil {
 				m.calls = append(m.calls, fmt.Sprintf("metrics %d", m.ingest))
 				switch m.ingest {
@@ -87,7 +74,11 @@ func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 			if env.Metrics != nil {
 				call := "metrics"
 				for _, e := range env.Metrics.Events {
-					m.events = append(m.events, strings.TrimSpace(e.Type+" "+e.Text))
+					text := ""
+					if e.Text != nil {
+						text = *e.Text
+					}
+					m.events = append(m.events, strings.TrimSpace(e.Type+" "+text))
 					if e.Type == "job_finished" {
 						call = "metrics job_finished"
 					}

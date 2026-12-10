@@ -1,0 +1,77 @@
+// Job metrics ingest request: POST /api/v1/ingest/{job_id}
+// Content-Type: application/x-protobuf, Content-Encoding: gzip or none.
+//
+// Both sides read and write it by hand with
+// google.golang.org/protobuf/encoding/protowire (no generated code); this
+// file is the contract, and both test against testdata/golden.bin, which is
+// protoc --encode of testdata/golden.txtpb. The agent and the server each
+// keep a copy of this file and of the golden files: keep them identical.
+syntax = "proto3";
+
+package jobmetrics.ingest.v1;
+
+message IngestRequest {
+  // Agent version: 1-64 of [A-Za-z0-9._+-].
+  string agent = 1;
+  // Each section is optional; at least one is required.
+  Metrics metrics = 2;
+  Logs logs = 3;
+}
+
+message Metrics {
+  // Sent once per job, with the first batch.
+  Meta meta = 1;
+  repeated Sample samples = 2;
+  repeated Event events = 3;
+}
+
+message Meta {
+  uint32 ncpu = 1;
+  uint64 mem_total = 2; // bytes
+}
+
+// One 2 s reading. Counters are deltas since the previous sample.
+message Sample {
+  int64 t = 1;    // unix ms
+  sint64 ci = 2;  // index of the running command, -1 between commands
+  uint32 cpu = 3; // busy CPU, hundredths of a percent (0-10000)
+  uint32 st = 4;  // steal, hundredths of a percent (0-10000)
+  uint64 mem = 5; // bytes in use
+  uint64 dr = 6;  // disk bytes read
+  uint64 dw = 7;  // disk bytes written
+  uint64 dro = 8; // disk read ops
+  uint64 dwo = 9; // disk write ops
+  uint64 rx = 10; // network bytes received
+  uint64 tx = 11; // network bytes sent
+  uint64 rxp = 12; // packets received
+  uint64 txp = 13; // packets sent
+  uint64 peers = 14; // distinct remote peers
+  uint64 udp = 15;   // UDP flows
+}
+
+// A command boundary or the end of the job. Fields not listed for a type
+// must be absent.
+message Event {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    CMD_STARTED = 1;  // t, ci, text
+    CMD_FINISHED = 2; // t, ci, exit, dur_ms
+    JOB_FINISHED = 3; // t, samples_taken, samples_dropped
+  }
+  Type type = 1;
+  int64 t = 2; // unix ms
+  uint64 ci = 3;
+  string text = 4; // command text, at most 200 characters, no control characters
+  sint64 exit = 5; // -1 to 255
+  uint64 dur_ms = 6;
+  uint64 samples_taken = 7;
+  uint64 samples_dropped = 8;
+}
+
+message Logs {
+  // seq of the first event; events of a job are numbered from 0.
+  uint64 seq = 1;
+  // Each event is one line of the job log as the agent's file backend
+  // writes it (JSON), byte for byte.
+  repeated bytes events = 2;
+}

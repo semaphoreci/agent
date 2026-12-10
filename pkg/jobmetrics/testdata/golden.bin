@@ -1,0 +1,5 @@
+
+v2.7.0+goldenÈ
+	@€€€€€	Ğ¯ñÂ±4M ¿ñÂ±4N (€€€€€0€€€€€8€€€€€@€Â×/H€Â×/P€€€€€X€€€€€`€”ëÜh€”ëÜpÀ„=xÀ„=.ğÎñÂ±4 œ… â	(€€€€0€ 8@PX€`ÿh€€pxÀŞñÂ±4¦ (•šï:0ÿ“ëÜHP`	è§ñÂ±45Ü«ñÂ±4N"'make test && echo "Ã¼nÃ¯ <b>" | tee out	ˆÇñÂ±4ØÖñÂ±4N(0€ğ²RÌÚñÂ±4(ş0	¨æñÂ±4œêñÂ±48€Æ
+@€Æ
+Õ¬.{"event":"job_started","timestamp":1700000000}c{"event":"cmd_started","timestamp":1700000001,"directive":"echo \"\u003cb\u003e\" \u0026\u0026 ls"}t{"event":"cmd_output","timestamp":1700000001,"output":"\u001b[32mgreen\u001b[0m\nline2\r\n\ttab \u0000 nul Ã¼nÃ¯\n"}{"event":"cmd_finished","timestamp":1700000002,"directive":"echo","exit_code":1,"started_at":1700000001,"finished_at":1700000002}A{"event":"job_finished","timestamp":1700000003,"result":"failed"}
