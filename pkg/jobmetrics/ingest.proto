@@ -1,11 +1,12 @@
 // Job metrics ingest request: POST /api/v1/ingest/{job_id}
 // Content-Type: application/x-protobuf, Content-Encoding: gzip or none.
 //
-// Both sides read and write it by hand with
-// google.golang.org/protobuf/encoding/protowire (no generated code); this
-// file is the contract, and both test against testdata/golden.bin, which is
-// protoc --encode of testdata/golden.txtpb. The agent and the server each
-// keep a copy of this file and of the golden files: keep them identical.
+// Both sides use code generated from this file with protoc-gen-go (make
+// pb.gen, versions pinned there); go_package is set by each side on the
+// protoc command line, so the file stays the same in both. Both test against
+// testdata/golden.bin, which is protoc --encode of testdata/golden.txtpb.
+// The agent and the server each keep a copy of this file and of the golden
+// files: keep them identical.
 syntax = "proto3";
 
 package jobmetrics.ingest.v1;

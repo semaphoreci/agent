@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/semaphoreci/agent/pkg/eventlogger"
+	pb "github.com/semaphoreci/agent/pkg/jobmetrics/ingestpb"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -167,7 +168,7 @@ func (p *LogPusher) Stop(timeout time.Duration) {
 
 // section encodes the pending events as a log section, nil when there is
 // nothing to send.
-func (p *LogPusher) section() []byte {
+func (p *LogPusher) section() *pb.Logs {
 	if p == nil {
 		return nil
 	}

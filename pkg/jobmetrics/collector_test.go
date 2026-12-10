@@ -831,7 +831,7 @@ func Test__PushIsProtobufGzippedOnlyWhenLarge(t *testing.T) {
 		if c.gzipped {
 			assert.Equal(t, "gzip", got.encoding)
 			assert.Equal(t, []byte{0x1f, 0x8b}, got.wire[:2], "gzip magic")
-			plain := encodeRequest(in.Agent, in.Metrics.Raw, nil)
+			plain := encodeRequest(in.Agent, encodeMetrics(in.Metrics.Meta, in.Metrics.Samples, in.Metrics.Events), nil)
 			assert.GreaterOrEqual(t, len(plain), GzipMinBytes)
 			assert.Less(t, len(got.wire), len(plain), "compressed")
 		} else {

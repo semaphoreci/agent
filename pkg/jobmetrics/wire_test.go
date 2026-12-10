@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func i64p(v int64) *int64   { return &v }
@@ -115,7 +116,7 @@ func Test__SectionsAreOptional(t *testing.T) {
 func Test__PercentagesAreExactInHundredths(t *testing.T) {
 	for k := 0; k <= 10000; k++ {
 		v := pct(float64(k) / 100)
-		require.Equal(t, uint64(k), hundredths(v), "%d", k)
+		require.Equal(t, uint32(k), hundredths(v), "%d", k)
 		require.Equal(t, float64(k)/100, v, "%d", k)
 	}
 	for total := uint64(1); total <= 2000; total += 7 {
@@ -146,14 +147,14 @@ func Test__LogSectionStaysWithinTheServerCap(t *testing.T) {
 		}
 		sec := p.section()
 		require.NotNil(t, sec)
-		assert.LessOrEqual(t, len(sec), MaxLogBatchBytes, "event size %d", size)
+		assert.LessOrEqual(t, proto.Size(sec), MaxLogBatchBytes, "event size %d", size)
 		in, err := DecodeIngest("", encodeRequest("v1", nil, sec))
 		require.NoError(t, err)
 		assert.NotEmpty(t, in.Logs.Events)
 		// One more event would not have fitted (the size estimate counts
 		// 11 bytes for seq).
 		if len(in.Logs.Events) < 8 {
-			assert.Greater(t, len(sec)+len(line)+logEventCost+11, MaxLogBatchBytes, "event size %d: section as full as allowed", size)
+			assert.Greater(t, proto.Size(sec)+len(line)+logEventCost+11, MaxLogBatchBytes, "event size %d: section as full as allowed", size)
 		}
 	}
 }
