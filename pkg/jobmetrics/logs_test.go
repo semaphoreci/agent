@@ -61,7 +61,12 @@ func (f *fakeLogs) handle(w http.ResponseWriter, r *http.Request) {
 				Events []json.RawMessage `json:"events"`
 			} `json:"logs"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		raw, _, ok := ingestJSON(r)
+		if !ok {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			return
 		}
@@ -401,7 +406,12 @@ func Test__RefusedRequestStopsLogsButKeepsMetrics(t *testing.T) {
 				return
 			}
 			var env map[string]json.RawMessage
-			_ = json.NewDecoder(r.Body).Decode(&env)
+			raw, _, ok := ingestJSON(r)
+			if !ok {
+				w.WriteHeader(http.StatusUnsupportedMediaType)
+				return
+			}
+			_ = json.Unmarshal(raw, &env)
 			if _, ok := env["logs"]; ok {
 				w.WriteHeader(code)
 				return

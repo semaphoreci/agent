@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -65,7 +66,13 @@ func newMetricsTestServer(t *testing.T, ingest int) *metricsTestServer {
 					Events []json.RawMessage `json:"events"`
 				} `json:"logs"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&env)
+			// Like the server: gzip bodies only.
+			zr, err := gzip.NewReader(r.Body)
+			if r.Header.Get("Content-Encoding") != "gzip" || err != nil {
+				w.WriteHeader(http.StatusUnsupportedMediaType)
+				return
+			}
+			_ = json.NewDecoder(zr).Decode(&env)
 			if m.ingest != http.StatusNoContent && env.Metrics != nil {
 				m.calls = append(m.calls, fmt.Sprintf("metrics %d", m.ingest))
 				switch m.ingest {

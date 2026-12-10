@@ -6,7 +6,8 @@
 // POST <url>/api/v1/token/<job_id> for a short-lived ingest token scoped to
 // the job, which authenticates POST <url>/api/v1/ingest/<job_id>: one request
 // about every second carrying the pending metrics and the pending log events
-// (see LogPusher). A 401 on push triggers a new exchange.
+// (see LogPusher), as a gzip body (Content-Encoding: gzip). A 401 on push
+// triggers a new exchange.
 //
 // The collector never blocks or fails the job: every error is logged and
 // the data is buffered (bounded) or dropped.
@@ -14,6 +15,7 @@ package jobmetrics
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -530,9 +532,15 @@ func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, resu
 	if lbody != nil {
 		env["logs"] = lbody
 	}
-	body, err := json.Marshal(env)
+	raw, err := json.Marshal(env)
 	if err != nil {
 		return resultDrop, resultStop, 0
+	}
+	// Batch limits apply to the JSON; the request carries it gzipped. Every
+	// attempt reads the same bytes from a new reader.
+	body, err := gzipBody(raw)
+	if err != nil {
+		return resultRetry, resultRetry, 0
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		token, err := c.ingestToken(ctx, attempt > 0)
@@ -544,7 +552,7 @@ func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, resu
 			return resultRetry, resultRetry, 0
 		}
 		var ans ingestAnswer
-		code, err := c.post(ctx, c.opts.URL+"/api/v1/ingest/"+c.opts.JobID, token, body, &ans)
+		code, err := c.post(ctx, c.opts.URL+"/api/v1/ingest/"+c.opts.JobID, token, body, true, &ans)
 		if err != nil {
 			log.Debugf("Job metrics: push: %v", err)
 			return resultRetry, resultRetry, 0
@@ -649,7 +657,7 @@ func (c *Collector) exchange(ctx context.Context) (string, error) {
 		Token     string `json:"token"`
 		ExpiresAt int64  `json:"expires_at"`
 	}
-	code, err := c.post(ctx, c.opts.URL+"/api/v1/token/"+c.opts.JobID, c.opts.CallbackToken, nil, &resp)
+	code, err := c.post(ctx, c.opts.URL+"/api/v1/token/"+c.opts.JobID, c.opts.CallbackToken, nil, false, &resp)
 	if err != nil {
 		return "", err
 	}
@@ -677,7 +685,32 @@ func (c *Collector) exchange(ctx context.Context) (string, error) {
 	}
 }
 
-func (c *Collector) post(ctx context.Context, url, token string, body []byte, out interface{}) (int, error) {
+// gzipWriters keeps compressors between pushes (one push about every second).
+var gzipWriters = sync.Pool{New: func() interface{} {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return w
+}}
+
+// gzipBody compresses an ingest request body.
+func gzipBody(b []byte) ([]byte, error) {
+	zw := gzipWriters.Get().(*gzip.Writer)
+	defer func() {
+		zw.Reset(io.Discard)
+		gzipWriters.Put(zw)
+	}()
+	var buf bytes.Buffer
+	buf.Grow(len(b)/4 + 64)
+	zw.Reset(&buf)
+	if _, err := zw.Write(b); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (c *Collector) post(ctx context.Context, url, token string, body []byte, gzipped bool, out interface{}) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
@@ -685,6 +718,9 @@ func (c *Collector) post(ctx context.Context, url, token string, body []byte, ou
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if gzipped {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 	if c.opts.UserAgent != "" {
 		req.Header.Set("User-Agent", c.opts.UserAgent)
