@@ -95,7 +95,9 @@ func (p *LogPusher) LogEvent(event interface{}) {
 
 // encodeEvent marshals an event exactly like the file backend, after
 // cutting its text fields to the server's limits. Events within the limits
-// are encoded byte for byte as the file backend writes them.
+// are encoded byte for byte as the file backend writes them. The lines go
+// out as protobuf bytes, not strings, so the server does not UTF-8 check
+// them; json.Marshal already replaces invalid UTF-8 with U+FFFD.
 func encodeEvent(event interface{}) ([]byte, error) {
 	switch e := event.(type) {
 	case *eventlogger.CommandStartedEvent:
