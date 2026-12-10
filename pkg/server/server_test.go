@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,6 +248,80 @@ func Test__JobLogsArchivatorStatusIsSetOnlyOnSuccessfulStream(t *testing.T) {
 
 		assert.Equal(t, http.StatusInternalServerError, rr.Code)
 		assert.Equal(t, jobs.JobLogArchivalStatusFailed, testServer.ActiveJob.GetLogArchivalStatus())
+	})
+}
+
+func Test__JobLogsAreGzippedWhenTheClientAcceptsGzip(t *testing.T) {
+	dummyKey := "dummykey"
+	testServer := NewServer(ServerConfig{
+		HTTPClient: http.DefaultClient,
+		JWTSecret:  []byte(dummyKey),
+	})
+
+	token, err := generateToken(dummyKey)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	line := "{\"event\":\"job_started\"}\n"
+	testServer.ActiveJob = &jobs.Job{
+		Request: &api.JobRequest{JobID: "job-gzip"},
+		Logger:  &eventlogger.Logger{Backend: staticReadBackend{line: line}},
+	}
+
+	fetch := func(acceptEncoding string) *httptest.ResponseRecorder {
+		req, _ := http.NewRequest("GET", "/jobs/job-gzip/log", nil)
+		req.Header.Add("Authorization", "Token "+token)
+		if acceptEncoding != "" {
+			req.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+
+		rr := httptest.NewRecorder()
+		testServer.router.ServeHTTP(rr, req)
+		return rr
+	}
+
+	t.Run("client accepts gzip -> gzip body", func(t *testing.T) {
+		rr := fetch("deflate, gzip, br, zstd")
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Equal(t, "gzip", rr.Header().Get("Content-Encoding"))
+		assert.Equal(t, "Accept-Encoding", rr.Header().Get("Vary"))
+
+		reader, err := gzip.NewReader(rr.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+
+		body, err := io.ReadAll(reader)
+		assert.NoError(t, err)
+		assert.Equal(t, line, string(body))
+	})
+
+	t.Run("client does not accept gzip -> plain body", func(t *testing.T) {
+		for _, acceptEncoding := range []string{"", "deflate", "gzip;q=0"} {
+			rr := fetch(acceptEncoding)
+			assert.Equal(t, http.StatusOK, rr.Code)
+			assert.Empty(t, rr.Header().Get("Content-Encoding"), acceptEncoding)
+			assert.Equal(t, line, rr.Body.String(), acceptEncoding)
+		}
+	})
+
+	t.Run("job does not match -> 403, body still decodes", func(t *testing.T) {
+		req, _ := http.NewRequest("GET", "/jobs/other-job/log", nil)
+		req.Header.Add("Authorization", "Token "+token)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rr := httptest.NewRecorder()
+		testServer.router.ServeHTTP(rr, req)
+
+		assert.Equal(t, http.StatusForbidden, rr.Code)
+		reader, err := gzip.NewReader(rr.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+
+		body, err := io.ReadAll(reader)
+		assert.NoError(t, err)
+		assert.Contains(t, string(body), "job is not running")
 	})
 }
 

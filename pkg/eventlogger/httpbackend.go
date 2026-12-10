@@ -3,6 +3,7 @@ package eventlogger
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/semaphoreci/agent/pkg/httputils"
 	"github.com/semaphoreci/agent/pkg/random"
 	log "github.com/sirupsen/logrus"
 )
@@ -64,6 +66,10 @@ var errNoMoreSpace = errors.New("no more space available for logs - stopping")
 // Memory stays bounded by the batch size and the channel size; the backlog
 // lives in the file.
 //
+// Request bodies are gzip-compressed once the server answers with
+// "Accept-Encoding: gzip" (RFC 7694), until a compressed request goes wrong
+// (see needsPlainResend). Batches are sized by their uncompressed bytes.
+//
 
 type logBatch struct {
 	startFrom     int
@@ -81,8 +87,11 @@ type HTTPBackend struct {
 	maxFlushDuration   time.Duration
 
 	// Owned by the sender goroutine.
-	startFrom int
-	sizer     *requestSizer
+	startFrom         int
+	sizer             *requestSizer
+	serverAcceptsGzip bool
+	gzipOff           bool
+	gzipWriter        *gzip.Writer
 
 	written      atomic.Int64
 	writtenBytes atomic.Int64
@@ -499,10 +508,15 @@ func (l *HTTPBackend) delay() time.Duration {
 }
 
 func (l *HTTPBackend) sendBatch(batch logBatch) error {
-	log.Infof("Pushing next batch of logs with %d log events (%d bytes)...", batch.nextStartFrom-batch.startFrom, len(batch.body))
-
 	url := fmt.Sprintf("%s?start_from=%d", l.config.URL, batch.startFrom)
-	response, err := l.post(url, batch.body)
+	body, compressed := l.encode(batch.body)
+	if compressed {
+		log.Infof("Pushing next batch of logs with %d log events (%d bytes, %d gzipped)...", batch.nextStartFrom-batch.startFrom, len(batch.body), len(body))
+	} else {
+		log.Infof("Pushing next batch of logs with %d log events (%d bytes)...", batch.nextStartFrom-batch.startFrom, len(batch.body))
+	}
+
+	response, err := l.post(url, body, compressed)
 	if err != nil {
 		return err
 	}
@@ -517,10 +531,25 @@ func (l *HTTPBackend) sendBatch(batch logBatch) error {
 
 		l.config.Token = newToken
 		log.Infof("Retrying log push with refreshed token...")
-		response, err = l.post(url, batch.body)
+		response, err = l.post(url, body, compressed)
 		if err != nil {
 			return err
 		}
+	}
+
+	// Plain bodies work with every server. Sending the batch again at the same
+	// position replaces whatever a server that did not decode it stored.
+	if compressed && needsPlainResend(response) {
+		log.Warnf("Compressed log push got %s without gzip support in the answer - sending logs uncompressed from now on", response.Status)
+		l.gzipOff = true
+		response, err = l.post(url, batch.body, false)
+		if err != nil {
+			return err
+		}
+	}
+
+	if httputils.AcceptsGzip(response.Header) {
+		l.serverAcceptsGzip = true
 	}
 
 	switch response.StatusCode {
@@ -548,15 +577,60 @@ func (l *HTTPBackend) sendBatch(batch logBatch) error {
 	}
 }
 
+// needsPlainResend reports whether the answer to a compressed batch leaves
+// doubt that the server decoded it: an accepted batch without the server
+// saying it reads gzip, or a client error that may come from the encoding.
+func needsPlainResend(response *http.Response) bool {
+	switch response.StatusCode {
+	case http.StatusOK:
+		return !httputils.AcceptsGzip(response.Header)
+	case http.StatusUnauthorized, http.StatusUnprocessableEntity:
+		return false
+	default:
+		return response.StatusCode >= 400 && response.StatusCode < 500
+	}
+}
+
+// encode returns the body to send and whether it is gzip-compressed.
+func (l *HTTPBackend) encode(body []byte) ([]byte, bool) {
+	if !l.serverAcceptsGzip || l.gzipOff {
+		return body, false
+	}
+
+	buffer := bytes.NewBuffer(make([]byte, 0, len(body)/4))
+	if l.gzipWriter == nil {
+		// BestSpeed is a valid level, so this never fails.
+		l.gzipWriter, _ = gzip.NewWriterLevel(buffer, gzip.BestSpeed)
+	} else {
+		l.gzipWriter.Reset(buffer)
+	}
+
+	if _, err := l.gzipWriter.Write(body); err != nil {
+		log.Errorf("Error compressing logs: %v - sending them uncompressed", err)
+		return body, false
+	}
+
+	if err := l.gzipWriter.Close(); err != nil {
+		log.Errorf("Error compressing logs: %v - sending them uncompressed", err)
+		return body, false
+	}
+
+	return buffer.Bytes(), true
+}
+
 // post sends one batch of logs. The response body is drained and closed
-// before returning, so callers can only inspect the status.
-func (l *HTTPBackend) post(url string, body []byte) (*http.Response, error) {
+// before returning, so callers can only inspect the status and headers.
+func (l *HTTPBackend) post(url string, body []byte, compressed bool) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(l.ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 
 	request.Header.Set("Content-Type", "text/plain")
+	if compressed {
+		request.Header.Set("Content-Encoding", "gzip")
+	}
+
 	request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", l.config.Token))
 	request.Header.Set("User-Agent", l.config.UserAgent)
 	response, err := l.client.Do(request)
