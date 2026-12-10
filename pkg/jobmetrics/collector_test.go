@@ -397,8 +397,8 @@ func Test__IngestAnswers(t *testing.T) {
 		{"too large stops", http.StatusRequestEntityTooLarge, true, true, false},
 		{"rate limited retries", http.StatusTooManyRequests, false, false, true},
 		{"server error retries", http.StatusBadGateway, false, false, true},
-		{"unsupported encoding retries", http.StatusUnsupportedMediaType, false, false, true},
-		{"bad request retries", http.StatusBadRequest, false, false, true},
+		{"unsupported encoding drops the batch, no retry loop", http.StatusUnsupportedMediaType, true, false, false},
+		{"bad request drops the batch, no retry loop", http.StatusBadRequest, true, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -902,4 +902,30 @@ func Test__GzipBodyRoundTripsAndIsSafeConcurrently(t *testing.T) {
 	back, err := io.ReadAll(zr)
 	require.NoError(t, err)
 	assert.Empty(t, back)
+}
+
+func Test__UndecodableBodyAnswersStopTheCollectorInsteadOfLooping(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnsupportedMediaType} {
+		srv := newFakeIngest(t)
+		srv.ingest = func(int, string) int { return code }
+		// whole-request answer, like the server's 400/415
+		srv.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/ingest/"+testJobID {
+				srv.mu.Lock()
+				srv.pushes++
+				srv.mu.Unlock()
+				w.WriteHeader(code)
+				return
+			}
+			srv.handle(w, r)
+		})
+		c := newTestCollector(t, srv.server.URL, newFakeFS(t), nil)
+		c.sample()
+		for i := 0; i < maxConsecutiveRejects; i++ {
+			c.sample()
+			assert.True(t, c.push(t.Context()), "%d: dropped, not pinned for a resend", code)
+		}
+		assert.True(t, c.stopped, "%d", code)
+		assert.Equal(t, maxConsecutiveRejects, srv.pushes, "%d: one request per batch, no retries", code)
+	}
 }

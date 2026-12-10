@@ -566,10 +566,12 @@ func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, resu
 		case http.StatusGone:
 			log.Infof("Job metrics: server answered %d, stopping", code)
 			return resultStop, resultStop, 0
-		case http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		case http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity,
+			http.StatusBadRequest, http.StatusUnsupportedMediaType:
 			// Refused as a whole, by the endpoint or by a filter in front of
-			// it (body size or content rules). Log content is the likely
-			// trigger and resending it gets the same answer: stop the logs
+			// it (body size, content rules, or a body it cannot decode, 400
+			// and 415). Resending the same bytes gets the same answer, so
+			// never loop on it. Log content is the likely trigger: stop the logs
 			// (the local log is complete) and resend the metrics alone. A
 			// metrics-only request refused this way is dropped, and too many
 			// of those stop the collector.
