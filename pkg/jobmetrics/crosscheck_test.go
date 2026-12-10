@@ -1,10 +1,10 @@
 package jobmetrics
 
-// Cross-checks of the hand-written encoder (and the test decoder,
-// DecodeIngest) against google.golang.org/protobuf, driven by
-// ingest.proto's descriptor (testdata/ingest.desc = protoc
-// --include_imports --descriptor_set_out of ingest.proto; tests only,
-// nothing is generated for the build).
+// Cross-checks of the encoder (the mapping from the collector's types to
+// the generated messages) and of the test decoder, DecodeIngest, against
+// google.golang.org/protobuf's dynamic messages, driven by ingest.proto's
+// descriptor (testdata/ingest.desc = protoc --include_imports
+// --descriptor_set_out of ingest.proto).
 //
 // What the encoder knowingly does beyond plain proto3:
 //   - negative values of uint64 fields (mem, peers, udp, event ci and
@@ -21,6 +21,7 @@ import (
 	"os"
 	"testing"
 
+	pb "github.com/semaphoreci/agent/pkg/jobmetrics/ingestpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -122,7 +123,8 @@ func toDynamic(d protoreflect.MessageDescriptor, in *Ingest) *dynamicpb.Message 
 
 // encode is what the collector sends for in.
 func encode(in *Ingest) []byte {
-	var m, l []byte
+	var m *pb.Metrics
+	var l *pb.Logs
 	if in.Metrics != nil {
 		m = encodeMetrics(in.Metrics.Meta, in.Metrics.Samples, in.Metrics.Events)
 	}

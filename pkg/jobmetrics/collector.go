@@ -28,6 +28,9 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	pb "github.com/semaphoreci/agent/pkg/jobmetrics/ingestpb"
+	"google.golang.org/protobuf/proto"
 	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
@@ -140,10 +143,12 @@ type Collector struct {
 	rejects     int
 
 	// A batch whose outcome is unknown (timeout, connection error, 5xx)
-	// is resent byte for byte, so a 409 on the resend means the server
-	// stored exactly that batch. pinNS and pinNE are the buffered samples
-	// and events it holds, always at the head of the buffers.
-	pinBody []byte
+	// is resent byte for byte (the same message, which holds copies of
+	// the values, encodes to the same bytes), so a 409 on the resend means
+	// the server stored exactly that batch. pinNS and pinNE are the
+	// buffered samples and events it holds, always at the head of the
+	// buffers.
+	pinBody *pb.Metrics
 	pinNS   int
 	pinNE   int
 
@@ -401,7 +406,7 @@ func (c *Collector) push(ctx context.Context) bool {
 		// Metrics section: the pinned batch (outcome unknown, resent byte
 		// for byte) or the next one from the buffers.
 		c.mu.Lock()
-		var mbody []byte
+		var mbody *pb.Metrics
 		mpending := false
 		if !c.stopped {
 			if c.pinBody != nil {
@@ -442,7 +447,7 @@ func (c *Collector) push(ctx context.Context) bool {
 
 // applyMetrics books the outcome of the metrics section; mbody is the
 // batch that was sent.
-func (c *Collector) applyMetrics(body []byte, res result) {
+func (c *Collector) applyMetrics(body *pb.Metrics, res result) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns, ne := c.pinNS, c.pinNE
@@ -486,12 +491,12 @@ const (
 
 // encode builds the next batch from the head of the buffers, as large as the
 // server takes. Callers hold c.mu.
-func (c *Collector) encode(meta *Meta) ([]byte, int, int) {
+func (c *Collector) encode(meta *Meta) (*pb.Metrics, int, int) {
 	ns := min(len(c.samples), MaxSamplesPerBatch)
 	ne := min(len(c.events), MaxEventsPerBatch)
 	for {
 		body := encodeMetrics(meta, c.samples[:ns], c.events[:ne])
-		if len(body) <= MaxBatchBytes || ns+ne <= 1 {
+		if proto.Size(body) <= MaxBatchBytes || ns+ne <= 1 {
 			return body, ns, ne
 		}
 		if ne >= ns {
@@ -514,7 +519,7 @@ type ingestAnswer struct {
 
 // send posts one combined request with the sections that are not nil.
 // Returns the metrics outcome, the logs outcome and the server's next log seq.
-func (c *Collector) send(ctx context.Context, mbody, lbody []byte) (result, result, int64) {
+func (c *Collector) send(ctx context.Context, mbody *pb.Metrics, lbody *pb.Logs) (result, result, int64) {
 	// Batch limits apply to the encoded sections. The body is built once,
 	// so every attempt sends the same bytes.
 	body := encodeRequest(c.opts.AgentVersion, mbody, lbody)
