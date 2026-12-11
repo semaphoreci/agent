@@ -112,3 +112,20 @@ release.minor:
 release.patch:
 	git fetch --tags
 	latest=$$(git tag | sort --version-sort | tail -n 1); new=$$(echo $$latest | cut -c 2- | awk -F '.' '{ print "v" $$1 "." $$2 "." $$3+1 }'); echo $$new; git tag $$new; git push origin $$new
+
+# Generated protobuf code: pkg/jobmetrics/ingestpb/ingest.pb.go from
+# pkg/jobmetrics/ingest.proto. Versions pinned for reproducible output; the
+# generated file is checked in.
+PROTOC_VERSION=33.4
+PROTOC_GEN_GO_VERSION=v1.36.8
+pb.gen:
+	docker run --rm -v $(PWD):/src -w /src golang:1.26.11 sh -c '\
+	  set -e; \
+	  arch=$$(uname -m); [ "$$arch" = aarch64 ] && arch=aarch_64; \
+	  curl -fsSLo /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-linux-$$arch.zip; \
+	  python3 -m zipfile -e /tmp/protoc.zip /tmp/protoc; chmod +x /tmp/protoc/bin/protoc; \
+	  GOBIN=/tmp/bin go install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION); \
+	  mkdir -p pkg/jobmetrics/ingestpb; \
+	  /tmp/protoc/bin/protoc --plugin=/tmp/bin/protoc-gen-go -I pkg/jobmetrics \
+	    --go_out=pkg/jobmetrics/ingestpb --go_opt=paths=source_relative \
+	    --go_opt=Mingest.proto=github.com/semaphoreci/agent/pkg/jobmetrics/ingestpb ingest.proto'
