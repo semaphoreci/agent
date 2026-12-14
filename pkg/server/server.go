@@ -88,6 +88,9 @@ func NewServer(config ServerConfig) *Server {
 	// The path to check if agent is running
 	router.HandleFunc("/is_alive", server.isAlive).Methods("GET")
 
+	// Proves the agent holds its auth token secret (nonce challenge, no credential sent).
+	router.HandleFunc("/identity", server.Identity).Methods("GET")
+
 	router.HandleFunc("/status", jwtMiddleware(server.Status)).Methods("GET")
 	router.HandleFunc("/jobs", jwtMiddleware(server.Run)).Methods("POST")
 	router.HandleFunc("/jobs/{job_id}/log", jwtMiddleware(server.JobLogs)).Methods("GET")
