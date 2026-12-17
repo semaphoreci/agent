@@ -131,7 +131,7 @@ func encode(in *Ingest) []byte {
 	if in.Logs != nil {
 		l = encodeLogs(in.Logs.Seq, in.Logs.Events)
 	}
-	return encodeRequest(in.Agent, m, l)
+	return mustEncodeRequest(in.Agent, m, l)
 }
 
 func randomIngest(rng *rand.Rand) *Ingest {

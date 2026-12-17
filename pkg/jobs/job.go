@@ -105,6 +105,8 @@ type JobOptions struct {
 
 	// Where job metrics read /proc and /sys from. Tests only.
 	jobMetricsFS jobmetrics.ProcFS
+	// Changes the job metrics options. Tests only.
+	jobMetricsOptions func(*jobmetrics.Options)
 }
 
 // How long teardown waits for the last job metrics to be pushed. The
@@ -166,14 +168,18 @@ func NewJobWithOptions(options *JobOptions) (*Job, error) {
 	}
 
 	job.Executor = executor
-	job.metrics = jobmetrics.New(jobmetrics.Options{
+	metricsOptions := jobmetrics.Options{
 		URL:           options.JobMetricsURL,
 		JobID:         options.Request.JobID,
 		CallbackToken: options.Request.Callbacks.Token,
 		AgentVersion:  options.AgentVersion,
 		UserAgent:     options.UserAgent,
 		FS:            options.jobMetricsFS,
-	})
+	}
+	if options.jobMetricsOptions != nil {
+		options.jobMetricsOptions(&metricsOptions)
+	}
+	job.metrics = jobmetrics.New(metricsOptions)
 	if job.metrics != nil {
 		job.Logger.Observer = job.metrics
 	}

@@ -70,9 +70,10 @@ func (c *Collector) Logs() *LogPusher {
 
 // LogEvent queues one event. Safe for concurrent use; never blocks on I/O.
 func (p *LogPusher) LogEvent(event interface{}) {
-	if p == nil {
+	if p == nil || p.c.disabled.Load() {
 		return
 	}
+	defer p.c.recoverPanic("log hook")
 	line, err := encodeEvent(event)
 	if err != nil {
 		return
@@ -147,9 +148,10 @@ func clip(s string, max int) string {
 // job_finished event was logged; the collector's own loop has usually
 // stopped by then.
 func (p *LogPusher) Stop(timeout time.Duration) {
-	if p == nil {
+	if p == nil || p.c.disabled.Load() {
 		return
 	}
+	defer p.c.recoverPanic("final log flush")
 	p.stopOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()

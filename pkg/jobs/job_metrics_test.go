@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +130,10 @@ func fakeProcFS(t *testing.T) jobmetrics.ProcFS {
 }
 
 func runJobWithMetrics(t *testing.T, callbacks *metricsTestServer, metricsURL string, commands []api.Command) *Job {
+	return runJobWithMetricsOptions(t, callbacks, metricsURL, commands, nil)
+}
+
+func runJobWithMetricsOptions(t *testing.T, callbacks *metricsTestServer, metricsURL string, commands []api.Command, mod func(*jobmetrics.Options)) *Job {
 	testLogger, _ := eventlogger.DefaultTestLogger()
 	request := &api.JobRequest{
 		JobID:    "job-1",
@@ -142,12 +147,13 @@ func runJobWithMetrics(t *testing.T, callbacks *metricsTestServer, metricsURL st
 	}
 
 	job, err := NewJobWithOptions(&JobOptions{
-		Request:       request,
-		Client:        http.DefaultClient,
-		Logger:        testLogger,
-		JobMetricsURL: metricsURL,
-		AgentVersion:  "v0.0.0-test",
-		jobMetricsFS:  fakeProcFS(t),
+		Request:           request,
+		Client:            http.DefaultClient,
+		Logger:            testLogger,
+		JobMetricsURL:     metricsURL,
+		AgentVersion:      "v0.0.0-test",
+		jobMetricsFS:      fakeProcFS(t),
+		jobMetricsOptions: mod,
 	})
 	require.NoError(t, err)
 
@@ -318,6 +324,67 @@ func Test__FinishedCallbackDoesNotWaitForASlowMetricsEndpoint(t *testing.T) {
 			// metrics flush, bounded by its timeout.
 			flush := time.Since(finished)
 			assert.Less(t, flush, jobMetricsFlushTimeout+2*time.Second)
+		})
+	}
+}
+
+// panicTransport panics on every request, like a bug in the metrics client.
+type panicTransport struct{ calls atomic.Int32 }
+
+func (p *panicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	p.calls.Add(1)
+	panic("metrics transport bug")
+}
+
+// A panic in job metrics, wherever it happens, leaves the job and the
+// agent running and the job result unchanged.
+func Test__APanicInJobMetricsDoesNotChangeTheJob(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mod     func(*jobmetrics.Options, *panicTransport)
+		command string
+		result  string
+	}{
+		// The clock is read by the start, the command hooks and the sampler.
+		"start and hooks, passed": {
+			mod: func(o *jobmetrics.Options, _ *panicTransport) {
+				o.Now = func() time.Time { panic("metrics clock bug") }
+			},
+			command: testsupport.Output("hello"),
+			result:  "passed",
+		},
+		"start and hooks, failed": {
+			mod: func(o *jobmetrics.Options, _ *panicTransport) {
+				o.Now = func() time.Time { panic("metrics clock bug") }
+			},
+			command: "false",
+			result:  "failed",
+		},
+		// Every push panics, the final flush included.
+		"pusher and final flush, passed": {
+			mod:     func(o *jobmetrics.Options, rt *panicTransport) { o.Client = &http.Client{Transport: rt} },
+			command: testsupport.Output("hello"),
+			result:  "passed",
+		},
+		"pusher and final flush, failed": {
+			mod:     func(o *jobmetrics.Options, rt *panicTransport) { o.Client = &http.Client{Transport: rt} },
+			command: "false",
+			result:  "failed",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newMetricsTestServer(t, http.StatusNoContent)
+			rt := &panicTransport{}
+			job := runJobWithMetricsOptions(t, srv, srv.server.URL, []api.Command{{Directive: tc.command}},
+				func(o *jobmetrics.Options) { tc.mod(o, rt) })
+			require.NotNil(t, job.metrics)
+
+			calls, _, results := srv.snapshot()
+			assert.Equal(t, []string{"finished", "teardown_finished"}, calls, "no metrics, every callback")
+			require.Len(t, results, 1)
+			assert.Contains(t, results[0], `"result": "`+tc.result+`"`)
+			if strings.HasPrefix(name, "pusher") {
+				assert.Equal(t, int32(1), rt.calls.Load(), "the first panic turns metrics off")
+			}
 		})
 	}
 }

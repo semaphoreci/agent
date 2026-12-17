@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	pb "github.com/semaphoreci/agent/pkg/jobmetrics/ingestpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -50,7 +51,7 @@ func Test__EncodingMatchesProtoc(t *testing.T) {
 	want, err := os.ReadFile("testdata/golden.bin")
 	require.NoError(t, err)
 	agent, meta, samples, events, seq, logs := goldenRequest()
-	got := encodeRequest(agent, encodeMetrics(meta, samples, events), encodeLogs(seq, logs))
+	got := mustEncodeRequest(agent, encodeMetrics(meta, samples, events), encodeLogs(seq, logs))
 	assert.Equal(t, want, got)
 }
 
@@ -81,7 +82,7 @@ func Test__RoundTripZeroAndLargeValues(t *testing.T) {
 		{Type: "cmd_finished", T: 6, CI: i64p(math.MaxInt64), Exit: i64p(math.MinInt64), DurMs: i64p(math.MaxInt64)},
 	}
 	for _, gz := range []bool{false, true} {
-		body := encodeRequest("v1", encodeMetrics(meta, []Sample{zero, big, minCI}, events), encodeLogs(0, [][]byte{{}, []byte("x")}))
+		body := mustEncodeRequest("v1", encodeMetrics(meta, []Sample{zero, big, minCI}, events), encodeLogs(0, [][]byte{{}, []byte("x")}))
 		enc := ""
 		if gz {
 			var err error
@@ -100,11 +101,11 @@ func Test__RoundTripZeroAndLargeValues(t *testing.T) {
 }
 
 func Test__SectionsAreOptional(t *testing.T) {
-	in, err := DecodeIngest("", encodeRequest("v1", nil, encodeLogs(3, [][]byte{[]byte("{}")})))
+	in, err := DecodeIngest("", mustEncodeRequest("v1", nil, encodeLogs(3, [][]byte{[]byte("{}")})))
 	require.NoError(t, err)
 	assert.Nil(t, in.Metrics)
 	assert.EqualValues(t, 3, in.Logs.Seq)
-	in, err = DecodeIngest("", encodeRequest("v1", encodeMetrics(&Meta{NCPU: 2, MemTotal: 1 << 30}, nil, nil), nil))
+	in, err = DecodeIngest("", mustEncodeRequest("v1", encodeMetrics(&Meta{NCPU: 2, MemTotal: 1 << 30}, nil, nil), nil))
 	require.NoError(t, err)
 	assert.Nil(t, in.Logs)
 	assert.Empty(t, in.Metrics.Samples)
@@ -148,7 +149,7 @@ func Test__LogSectionStaysWithinTheServerCap(t *testing.T) {
 		sec := p.section()
 		require.NotNil(t, sec)
 		assert.LessOrEqual(t, proto.Size(sec), MaxLogBatchBytes, "event size %d", size)
-		in, err := DecodeIngest("", encodeRequest("v1", nil, sec))
+		in, err := DecodeIngest("", mustEncodeRequest("v1", nil, sec))
 		require.NoError(t, err)
 		assert.NotEmpty(t, in.Logs.Events)
 		// One more event would not have fitted (the size estimate counts
@@ -161,11 +162,35 @@ func Test__LogSectionStaysWithinTheServerCap(t *testing.T) {
 
 func Test__GzipThreshold(t *testing.T) {
 	assert.Equal(t, 256, GzipMinBytes)
-	small := encodeRequest("v2.7.0", encodeMetrics(nil, []Sample{{T: 1800000000000, CI: 3, CPU: 12.5, Mem: 1 << 30, DW: 4096}}, nil), nil)
+	small := mustEncodeRequest("v2.7.0", encodeMetrics(nil, []Sample{{T: 1800000000000, CI: 3, CPU: 12.5, Mem: 1 << 30, DW: 4096}}, nil), nil)
 	assert.Less(t, len(small), 100, "one steady-state sample")
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	_, _ = zw.Write(small)
 	_ = zw.Close()
 	assert.Greater(t, buf.Len(), len(small), "gzip makes a one-sample push bigger")
+}
+
+// mustEncodeRequest is encodeRequest for inputs that are known to encode.
+func mustEncodeRequest(agent string, metrics *pb.Metrics, logs *pb.Logs) []byte {
+	b, err := encodeRequest(agent, metrics, logs)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func Test__EncodeRequestReturnsAnErrorInsteadOfPanicking(t *testing.T) {
+	m := encodeMetrics(&Meta{NCPU: 2, MemTotal: 1 << 30}, nil, nil)
+
+	b, err := encodeRequest("v1", m, nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, b)
+
+	// Invalid UTF-8 in a protobuf string field is the one marshal error.
+	assert.NotPanics(t, func() {
+		b, err = encodeRequest("v\xff", m, nil)
+	})
+	assert.Error(t, err)
+	assert.Nil(t, b)
 }

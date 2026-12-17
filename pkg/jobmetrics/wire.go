@@ -94,7 +94,7 @@ const logEventCost = 1 + 3
 
 // encodeRequest is an IngestRequest from its sections (nil = absent). The
 // same messages always encode to the same bytes.
-func encodeRequest(agent string, metrics *pb.Metrics, logs *pb.Logs) []byte {
+func encodeRequest(agent string, metrics *pb.Metrics, logs *pb.Logs) ([]byte, error) {
 	// An empty section carries nothing: not sent.
 	if metrics != nil && proto.Size(metrics) == 0 {
 		metrics = nil
@@ -102,13 +102,13 @@ func encodeRequest(agent string, metrics *pb.Metrics, logs *pb.Logs) []byte {
 	if logs != nil && proto.Size(logs) == 0 {
 		logs = nil
 	}
+	// Only invalid UTF-8 fails, and the agent version and command text are
+	// sanitized to valid UTF-8; the caller handles it anyway.
 	b, err := proto.Marshal(&pb.IngestRequest{Agent: agent, Metrics: metrics, Logs: logs})
 	if err != nil {
-		// Only invalid UTF-8 fails, and the agent version and command
-		// text are valid UTF-8 (the text is sanitized).
-		panic(fmt.Sprintf("job metrics: encode: %v", err))
+		return nil, fmt.Errorf("job metrics: encode: %w", err)
 	}
-	return b
+	return b, nil
 }
 
 // Ingest is a decoded IngestRequest. The agent never decodes requests; this

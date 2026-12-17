@@ -10,7 +10,9 @@
 // when it is GzipMinBytes or larger. A 401 on push triggers a new exchange.
 //
 // The collector never blocks or fails the job: every error is logged and
-// the data is buffered (bounded) or dropped.
+// the data is buffered (bounded) or dropped. A panic anywhere in the
+// collector is recovered and logged, and turns the collector off for the
+// rest of the job.
 package jobmetrics
 
 import (
@@ -24,8 +26,10 @@ import (
 	"math"
 	"net/http"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -154,6 +158,11 @@ type Collector struct {
 
 	logs *LogPusher
 
+	// Set after a recovered panic: the collector does nothing more for
+	// this job. Read without c.mu, so a panic that left state half
+	// updated never blocks the job.
+	disabled atomic.Bool
+
 	pushMu    sync.Mutex // one push at a time
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -195,55 +204,94 @@ func New(o Options) *Collector {
 
 // Start begins sampling and pushing in the background.
 func (c *Collector) Start() {
-	if c == nil {
+	if c == nil || c.disabled.Load() {
 		return
 	}
+	defer c.recoverPanic("start")
 	c.startOnce.Do(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		c.mu.Lock()
 		c.cancel = cancel
 		c.done = make(chan struct{})
 		c.mu.Unlock()
+		// The loop starts even when the baseline panics, so done always
+		// closes; a disabled loop returns at once.
+		defer func() { go c.loop(ctx) }()
 		c.sample() // baseline for the deltas
-		go c.loop(ctx)
 	})
 }
 
 // loop samples and pushes on separate goroutines, so a slow endpoint
-// never delays a sample.
+// never delays a sample. A panic in either one turns the collector off and
+// ends both.
 func (c *Collector) loop(ctx context.Context) {
 	defer close(c.done)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
+	run := func(where string, d time.Duration, fn func()) {
+		defer wg.Done()
+		defer cancel()
+		defer c.recoverPanic(where)
+		c.every(ctx, d, fn)
+	}
 	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		every(ctx, c.opts.SampleInterval, c.sample)
-	}()
-	go func() {
-		defer wg.Done()
-		every(ctx, c.opts.FlushInterval, func() { c.push(ctx) })
-	}()
+	go run("sampler", c.opts.SampleInterval, c.sample)
+	go run("pusher", c.opts.FlushInterval, func() { c.push(ctx) })
 	wg.Wait()
 }
 
-func every(ctx context.Context, d time.Duration, fn func()) {
+func (c *Collector) every(ctx context.Context, d time.Duration, fn func()) {
 	t := time.NewTicker(d)
 	defer t.Stop()
-	for {
+	for !c.disabled.Load() {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			fn()
+			if !c.disabled.Load() {
+				fn()
+			}
 		}
 	}
 }
 
-// CommandStarted records the start of the next command.
-func (c *Collector) CommandStarted(directive string) {
-	if c == nil {
+// recoverPanic is deferred by every entry point of the collector: the job
+// path calls (Start, the command hooks, Stop) and the background loops. It
+// recovers a panic, logs it with the stack, and turns the collector off for
+// the rest of the job. The job and the agent go on.
+func (c *Collector) recoverPanic(where string) {
+	r := recover()
+	if r == nil {
 		return
 	}
+	c.disabled.Store(true)
+	msg := fmt.Sprintf("Job metrics: panic in the %s, job metrics are off for the rest of the job: %v\n%s", where, r, debug.Stack())
+	log.Error(c.redact(msg))
+}
+
+// redact removes the job's tokens from a panic report. It never waits for
+// c.mu: the panic may have happened while it was held.
+func (c *Collector) redact(s string) string {
+	if c.opts.CallbackToken != "" {
+		s = strings.ReplaceAll(s, c.opts.CallbackToken, "[redacted]")
+	}
+	if c.mu.TryLock() {
+		tok := c.token
+		c.mu.Unlock()
+		if tok != "" {
+			s = strings.ReplaceAll(s, tok, "[redacted]")
+		}
+	}
+	return s
+}
+
+// CommandStarted records the start of the next command.
+func (c *Collector) CommandStarted(directive string) {
+	if c == nil || c.disabled.Load() {
+		return
+	}
+	defer c.recoverPanic("command started hook")
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.nextCI > MaxCommandIndex {
@@ -259,9 +307,10 @@ func (c *Collector) CommandStarted(directive string) {
 
 // CommandFinished records the end of the running command.
 func (c *Collector) CommandFinished(exitCode int) {
-	if c == nil {
+	if c == nil || c.disabled.Load() {
 		return
 	}
+	defer c.recoverPanic("command finished hook")
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ci < 0 {
@@ -287,6 +336,7 @@ func (c *Collector) Stop(timeout time.Duration) {
 	if c == nil {
 		return
 	}
+	defer c.recoverPanic("final flush")
 	c.stopOnce.Do(func() { c.stop(timeout) })
 }
 
@@ -299,12 +349,17 @@ func (c *Collector) stop(timeout time.Duration) {
 	}
 	cancel()
 	<-done
+	if c.disabled.Load() {
+		return
+	}
 	c.sample()
-	c.mu.Lock()
-	c.finishing = true
-	taken, dropped := c.taken, c.dropped
-	c.addEvent(Event{Type: "job_finished", T: c.opts.Now().UnixMilli(), SamplesTaken: &taken, SamplesDropped: &dropped})
-	c.mu.Unlock()
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.finishing = true
+		taken, dropped := c.taken, c.dropped
+		c.addEvent(Event{Type: "job_finished", T: c.opts.Now().UnixMilli(), SamplesTaken: &taken, SamplesDropped: &dropped})
+	}()
 
 	ctx, cancelPush := context.WithTimeout(context.Background(), timeout)
 	defer cancelPush()
@@ -342,6 +397,9 @@ func (c *Collector) addEvent(e Event) {
 }
 
 func (c *Collector) sample() {
+	if c.disabled.Load() {
+		return
+	}
 	c.mu.Lock()
 	withConntrack := c.reads%conntrackEvery == 0
 	c.reads++
@@ -403,24 +461,10 @@ func (c *Collector) push(ctx context.Context) bool {
 	c.pushMu.Lock()
 	defer c.pushMu.Unlock()
 	for ctx.Err() == nil {
-		// Metrics section: the pinned batch (outcome unknown, resent byte
-		// for byte) or the next one from the buffers.
-		c.mu.Lock()
-		var mbody *pb.Metrics
-		mpending := false
-		if !c.stopped {
-			if c.pinBody != nil {
-				mbody, mpending = c.pinBody, true
-			} else if len(c.samples) > 0 || len(c.events) > 0 || (!c.metaSent && c.meta != nil) {
-				var meta *Meta
-				if !c.metaSent {
-					meta = c.meta
-				}
-				mbody, c.pinNS, c.pinNE = c.encode(meta)
-				mpending = true
-			}
+		if c.disabled.Load() {
+			return true
 		}
-		c.mu.Unlock()
+		mbody, mpending := c.nextMetrics()
 
 		// Logs section: rebuilt every time, the server dedupes by seq.
 		lbody := c.logs.section()
@@ -443,6 +487,29 @@ func (c *Collector) push(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// nextMetrics is the metrics section to send: the pinned batch (outcome
+// unknown, resent byte for byte) or the next one from the buffers.
+func (c *Collector) nextMetrics() (*pb.Metrics, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped {
+		return nil, false
+	}
+	if c.pinBody != nil {
+		return c.pinBody, true
+	}
+	if len(c.samples) > 0 || len(c.events) > 0 || (!c.metaSent && c.meta != nil) {
+		var meta *Meta
+		if !c.metaSent {
+			meta = c.meta
+		}
+		var mbody *pb.Metrics
+		mbody, c.pinNS, c.pinNE = c.encode(meta)
+		return mbody, true
+	}
+	return nil, false
 }
 
 // applyMetrics books the outcome of the metrics section; mbody is the
@@ -522,7 +589,17 @@ type ingestAnswer struct {
 func (c *Collector) send(ctx context.Context, mbody *pb.Metrics, lbody *pb.Logs) (result, result, int64) {
 	// Batch limits apply to the encoded sections. The body is built once,
 	// so every attempt sends the same bytes.
-	body := encodeRequest(c.opts.AgentVersion, mbody, lbody)
+	body, err := encodeRequest(c.opts.AgentVersion, mbody, lbody)
+	if err != nil {
+		// Resending the same sections fails the same way, as with a
+		// request the endpoint refuses: stop the logs and send the metrics
+		// alone, or drop a metrics-only batch.
+		log.Warnf("Job metrics: encoding the request: %v", err)
+		if lbody != nil && mbody != nil {
+			return resultRetry, resultStop, 0
+		}
+		return resultDrop, resultStop, 0
+	}
 	gzipped := len(body) >= GzipMinBytes
 	if gzipped {
 		var err error
