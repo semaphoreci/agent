@@ -1,0 +1,23 @@
+agent: "v2.7.0+golden"
+metrics {
+  meta { ncpu: 64 mem_total: 274877906944 }
+  samples { t: 1800000002000 ci: -1 cpu: 0 st: 0 mem: 0 dr: 0 dw: 0 dro: 0 dwo: 0 rx: 0 tx: 0 rxp: 0 txp: 0 peers: 0 udp: 0 }
+  samples { t: 1800000004000 ci: 0 cpu: 10000 st: 1 mem: 274877906944 dr: 68719476736 dw: 68719476736 dro: 100000000 dwo: 100000000 rx: 68719476736 tx: 68719476736 rxp: 1000000000 txp: 1000000000 peers: 1000000 udp: 1000000 }
+  samples { t: 1800000006000 ci: 10000 cpu: 3333 st: 1250 mem: 1073741824 dr: 4096 dw: 1 dro: 1 dwo: 0 rx: 127 tx: 128 rxp: 16383 txp: 16384 peers: 3 udp: 1 }
+  samples { t: 1800000008000 ci: 7 cpu: 3750 st: 5 mem: 123456789 dr: 999999999 dw: 0 dro: 0 dwo: 7 rx: 1 tx: 0 rxp: 1 txp: 0 peers: 0 udp: 0 }
+  events { type: CMD_STARTED t: 1800000001000 ci: 0 text: "" }
+  events { type: CMD_STARTED t: 1800000001500 ci: 10000 text: "make test && echo \"ünï <b>\" | tee out" }
+  events { type: CMD_FINISHED t: 1800000005000 ci: 0 exit: 0 dur_ms: 0 }
+  events { type: CMD_FINISHED t: 1800000007000 ci: 10000 exit: -1 dur_ms: 172800000 }
+  events { type: CMD_FINISHED t: 1800000007500 ci: 7 exit: 255 dur_ms: 1 }
+  events { type: JOB_FINISHED t: 1800000009000 samples_taken: 0 samples_dropped: 0 }
+  events { type: JOB_FINISHED t: 1800000009500 samples_taken: 172800 samples_dropped: 172800 }
+}
+logs {
+  seq: 300
+  events: "{\"event\":\"job_started\",\"timestamp\":1700000000}"
+  events: "{\"event\":\"cmd_started\",\"timestamp\":1700000001,\"directive\":\"echo \\\"\\u003cb\\u003e\\\" \\u0026\\u0026 ls\"}"
+  events: "{\"event\":\"cmd_output\",\"timestamp\":1700000001,\"output\":\"\\u001b[32mgreen\\u001b[0m\\nline2\\r\\n\\ttab \\u0000 nul ünï\\n\"}"
+  events: "{\"event\":\"cmd_finished\",\"timestamp\":1700000002,\"directive\":\"echo\",\"exit_code\":1,\"started_at\":1700000001,\"finished_at\":1700000002}"
+  events: "{\"event\":\"job_finished\",\"timestamp\":1700000003,\"result\":\"failed\"}"
+}

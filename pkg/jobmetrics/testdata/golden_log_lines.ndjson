@@ -1,0 +1,5 @@
+{"event":"job_started","timestamp":1700000000}
+{"event":"cmd_started","timestamp":1700000001,"directive":"echo \"\u003cb\u003e\" \u0026\u0026 ls"}
+{"event":"cmd_output","timestamp":1700000001,"output":"\u001b[32mgreen\u001b[0m\nline2\r\n\ttab \u0000 nul ünï\n"}
+{"event":"cmd_finished","timestamp":1700000002,"directive":"echo","exit_code":1,"started_at":1700000001,"finished_at":1700000002}
+{"event":"job_finished","timestamp":1700000003,"result":"failed"}
