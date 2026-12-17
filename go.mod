@@ -1,7 +1,6 @@
 module github.com/semaphoreci/agent
 
 require (
-	github.com/cenkalti/backoff/v4 v4.2.1
 	github.com/creack/pty v1.1.18
 	github.com/ghodss/yaml v1.0.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
